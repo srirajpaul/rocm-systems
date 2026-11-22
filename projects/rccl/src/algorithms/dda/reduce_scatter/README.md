@@ -1,7 +1,7 @@
 # DPX hierarchical DDA ReduceScatter
 
 `RCCL_DDA_RS_HIERARCHICAL=1` enables an experimental hierarchy inside DDA's
-fabric/VMM (SIMPLE) ReduceScatter path. The default is `0`. Eight- and sixteen-rank
+fabric/VMM (SIMPLE) ReduceScatter path. The default is `0`. Eight-, sixteen-, and thirty-two-rank
 gfx1250-strict DPX communicators use specialized kernels with fused staging.
 Small messages can still favor flat DDA. This switch does not
 change the existing DDA size thresholds or the LL/LL128 selection priority.
@@ -33,8 +33,8 @@ shards; each odd tile computes pair sums for odd destination shards. Stage 2
 reduces those partial sums within `(0,2,4,6)` or `(1,3,5,7)` and writes each rank's
 output shard. Reordered communicators use the actual destination rank offsets.
 
-For eight or sixteen ranks, staging is fused into the hierarchical kernel: each
-tile copies only the four or eight input shards needed by its sibling. It reads
+For eight, sixteen, or thirty-two ranks, staging is fused into the hierarchical kernel: each
+tile copies only the four, eight, or sixteen input shards needed by its sibling. It reads
 its own contributions directly from the send buffer. Each pair sum is written
 to the destination tile's scratch slot indexed by the producer rank, so the final
 reduction reads only local scratch. Incoming sums occupy the destination's own
@@ -51,10 +51,10 @@ The final barrier protects scratch reuse by subsequent collectives. Graph replay
 uses the existing device barrier protocol. Floating-point reduction order differs
 from flat DDA, so bitwise equality with the flat algorithm is not guaranteed.
 
-The eight- and sixteen-rank kernels specialize the four- and eight-peer scaleup
-loops, issuing all partial-sum loads before their dependent arithmetic. Both default to
-1024 threads per block, except sixteen-rank messages with total input at most
-8 MiB per rank use 512 threads. Both balance short grid-stride loops to avoid idle blocks.
+The eight-, sixteen-, and thirty-two-rank kernels specialize the four-, eight-, and sixteen-peer scaleup
+loops, issuing all partial-sum loads before their dependent arithmetic. They default to
+1024 threads per block, except sixteen-/thirty-two-rank messages with total input at most
+8 MiB per rank use 512 threads. They balance short grid-stride loops to avoid idle blocks.
 Large messages retain the full configured block cap. Small shards reduce the
 thread count automatically. Optional tuning controls, identical on every rank:
 
@@ -69,7 +69,9 @@ thread count automatically. Optional tuning controls, identical on every rank:
   original destination order; `2` additionally interleaves wave-sized work
   across destinations within each block's existing offset ownership. Values
   are clamped to 0–2. These modes apply to both the sequential and pipelined
-  eight-/sixteen-rank push kernels; other rank counts retain their existing path.
+  eight-/sixteen-rank push kernels. Thirty-two ranks support sequential schedules
+  `0` and `1`; the schedule override is clamped to 0–1 there. Other rank counts
+  retain their existing path.
   Rotation alone improved large-message timing in the 8-/16-rank experiments.
   Wave interleaving remains an experimental option and was slower than rotation
   alone. Staging, reduction order, launch geometry, memory operations, and
@@ -77,6 +79,7 @@ thread count automatically. Optional tuning controls, identical on every rank:
 - `RCCL_DDA_RS_HIER_PIPELINE=0` (default): set to `1` to enable the experimental
   double-buffered remote-write kernel on eight or sixteen ranks. It defaults to
   1024 threads; the thread override above also applies to this kernel.
+  Thirty-two ranks retain the sequential rotated kernel when this override is set.
 - `RCCL_DDA_RS_HIER_CHUNK_BYTES=1048576`: maximum bytes per producer chunk in
   pipeline mode, clamped to 1 KiB–1 MiB. The actual chunk is reduced to fit two
   banks per producer inside the existing scratch slots and rounded to 64 vectors.

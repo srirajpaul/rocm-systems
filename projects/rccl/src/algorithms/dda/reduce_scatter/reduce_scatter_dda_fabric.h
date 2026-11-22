@@ -14,8 +14,8 @@
  *                      instantiation covers any other clique size up to
  *                      kDdaMaxNranks.
  *
- * The flat path copies sendbuff to scratch before launch. The eight- and
- * sixteen-rank hierarchies stage only the sibling's shards inside the kernel.
+ * The flat path copies sendbuff to scratch before launch. The eight-, sixteen-,
+ * and thirty-two-rank hierarchies stage only the sibling's shards inside the kernel.
  * See LICENSE.txt for license information.
  ************************************************************************/
 
@@ -105,16 +105,23 @@ __global__ void ddaReduceScatterFabricHierarchical(
   const size_t start = (size_t(blockIdx.x) * blockDim.x + threadIdx.x) * elements;
   const size_t stride = size_t(gridDim.x) * blockDim.x * elements;
   if constexpr (Stage) {
-    static_assert(ScaleUp == 4 || ScaleUp == 8, "In-kernel staging requires eight or sixteen ranks");
+    static_assert(ScaleUp == 4 || ScaleUp == 8 || ScaleUp == 16,
+                  "In-kernel staging requires eight, sixteen, or thirty-two ranks");
     // Publish only the opposite rail's shards that our sibling needs. Our own contributions
     // are read directly from sendbuff during the pair reduction below.
 #pragma unroll
     for (int d = 0; d < 2 * ScaleUp; ++d) {
       if (d == hierarchy.scaleUpRanks[0] || d == hierarchy.scaleUpRanks[1] ||
           d == hierarchy.scaleUpRanks[2] || d == hierarchy.scaleUpRanks[3]) continue;
-      if constexpr (ScaleUp == 8) {
+      if constexpr (ScaleUp >= 8) {
         if (d == hierarchy.scaleUpRanks[4] || d == hierarchy.scaleUpRanks[5] ||
             d == hierarchy.scaleUpRanks[6] || d == hierarchy.scaleUpRanks[7]) continue;
+      }
+      if constexpr (ScaleUp == 16) {
+        if (d == hierarchy.scaleUpRanks[8] || d == hierarchy.scaleUpRanks[9] ||
+            d == hierarchy.scaleUpRanks[10] || d == hierarchy.scaleUpRanks[11] ||
+            d == hierarchy.scaleUpRanks[12] || d == hierarchy.scaleUpRanks[13] ||
+            d == hierarchy.scaleUpRanks[14] || d == hierarchy.scaleUpRanks[15]) continue;
       }
       const size_t shard = size_t(d) * count;
       for (size_t i = start; i < count; i += stride) {
@@ -130,7 +137,7 @@ __global__ void ddaReduceScatterFabricHierarchical(
     barrier.syncOnSameBlockIdx<true, true>();
   }
 
-  if constexpr (Stage) {
+  if constexpr (Stage && (ScaleUp == 4 || ScaleUp == 8)) {
     if (schedule == 2) {
       pushHierarchicalRsInterleaved<T, ScaleUp>(scratch, sendbuff, count, self, hierarchy, firstPeer,
         size_t(blockIdx.x) * blockDim.x * elements, count, stride, 0, 0);
@@ -166,7 +173,7 @@ __global__ void ddaReduceScatterFabricHierarchical(
   for (size_t i = start; i < count; i += stride) {
     const size_t offset = size_t(self) * count + i;
     uint4 sum{0, 0, 0, 0};
-    if constexpr (ScaleUp == 4 || ScaleUp == 8) {
+    if constexpr (ScaleUp == 4 || ScaleUp == 8 || ScaleUp == 16) {
       // Issue every specialized partial-sum load before dependent arithmetic.
       uint4 values[ScaleUp];
 #pragma unroll

@@ -23,7 +23,7 @@
 #include <cstdint>
 #include <algorithm>
 
-// Zero selects 1024 threads for fused staging, or 512 for small sixteen-rank
+// Zero selects 1024 threads for fused staging, or 512 for small sixteen-/thirty-two-rank
 // messages and the generic path.
 // Overrides must agree across ranks; block count cannot exceed allocated flags.
 RCCL_PARAM(DdaRsHierThreads, "DDA_RS_HIER_THREADS", 0);
@@ -69,14 +69,17 @@ static ncclResult_t ncclReduceScatterDdaFabricTyped(const void* sendbuff, void* 
 
   const bool stageEightRanks = nRanks == 8 && barrierState->rsHierarchy.nScaleUp == 4;
   const bool stageSixteenRanks = nRanks == 16 && barrierState->rsHierarchy.nScaleUp == 8;
-  const bool stageInKernel = stageEightRanks || stageSixteenRanks;
+  const bool stageThirtyTwoRanks = nRanks == 32 && barrierState->rsHierarchy.nScaleUp == 16;
+  const bool stageInKernel = stageEightRanks || stageSixteenRanks || stageThirtyTwoRanks;
   if (!stageInKernel) {
     CUDACHECK(cudaMemcpyAsync(comm->ddaScratch, sendbuff, totalCount * sizeof(T), cudaMemcpyDeviceToDevice, stream));
   }
 
   if (barrierState->rsHierarchy.nScaleUp != 0) {
-    const int schedule = stageInKernel ? std::clamp<int64_t>(rcclParamDdaRsHierSchedule(), 0, 2) : 0;
-    const int tunedThreads = stageSixteenRanks && totalCount * sizeof(T) <= (size_t(8) << 20) ? 512 : 1024;
+    const int schedule = stageInKernel
+                           ? std::clamp<int64_t>(rcclParamDdaRsHierSchedule(), 0, stageThirtyTwoRanks ? 1 : 2) : 0;
+    const int tunedThreads = (stageSixteenRanks || stageThirtyTwoRanks) &&
+                              totalCount * sizeof(T) <= (size_t(8) << 20) ? 512 : 1024;
     const int64_t requestedThreads = rcclParamDdaRsHierThreads() > 0
                                        ? rcclParamDdaRsHierThreads() : (stageInKernel ? tunedThreads : 512);
     const unsigned threads = std::clamp<int64_t>(requestedThreads, 64, 1024) / 64 * 64;
@@ -91,7 +94,7 @@ static ncclResult_t ncclReduceScatterDdaFabricTyped(const void* sendbuff, void* 
       if (trips <= 3) grid.x = std::max<size_t>(1, (vectors + trips * threads - 1) / (trips * threads));
     }
     block.x = std::min<size_t>(threads, std::max<size_t>(64, (vectors + 63) / 64 * 64));
-    if (stageInKernel && rcclParamDdaRsHierPipeline() != 0) {
+    if ((stageEightRanks || stageSixteenRanks) && rcclParamDdaRsHierPipeline() != 0) {
       const unsigned pipeThreads = rcclParamDdaRsHierThreads() > 0 ? threads : 1024;
       const unsigned producers = std::min<size_t>(cap / 2, vectors / (2 * pipeThreads));
       if (producers != 0) {
@@ -128,6 +131,11 @@ static ncclResult_t ncclReduceScatterDdaFabricTyped(const void* sendbuff, void* 
                          static_cast<const T*>(sendbuff), schedule);
     } else if (stageSixteenRanks) {
       hipExtLaunchKernelGGL((dda::common::ddaReduceScatterFabricHierarchical<T, 8, true>), grid, block, 0, stream,
+                         /*startEvent=*/nullptr, rcclTakeAddonStopEvent(comm), /*flags=*/0, d_ipcbuffs,
+                         static_cast<T*>(recvbuff), recvcount, comm->rank, barrierState->rsHierarchy, barrierHost,
+                         static_cast<const T*>(sendbuff), schedule);
+    } else if (stageThirtyTwoRanks) {
+      hipExtLaunchKernelGGL((dda::common::ddaReduceScatterFabricHierarchical<T, 16, true>), grid, block, 0, stream,
                          /*startEvent=*/nullptr, rcclTakeAddonStopEvent(comm), /*flags=*/0, d_ipcbuffs,
                          static_cast<T*>(recvbuff), recvcount, comm->rank, barrierState->rsHierarchy, barrierHost,
                          static_cast<const T*>(sendbuff), schedule);
