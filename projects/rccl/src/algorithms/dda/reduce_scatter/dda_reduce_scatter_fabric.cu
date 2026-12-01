@@ -24,7 +24,12 @@
 #include <cstddef>
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
 #include <type_traits>
+#include <unordered_map>
+#include <vector>
 
 // RCCL_DDA_RS_HIER: 1 (default) runs the hierarchical kernel when the comm splits into packages
 // (comm->ddaHierScaleIn, gfx1250 partition mode), 0 always runs the flat kernel. Must be the same on every rank.
@@ -51,6 +56,13 @@ RCCL_PARAM(DdaRsHierPieces, "DDA_RS_HIER_PIECES", 4);
 // RCCL_DDA_RS_HIER_BLOCKS: grid of the hierarchical kernel, 0 (default) = automatic (see kDdaRsHierMinBlocks).
 RCCL_PARAM(DdaRsHierBlocks, "DDA_RS_HIER_BLOCKS", 0);
 constexpr int kDdaRsHierMinBlocks = 128;
+// Measurement only. RCCL_DDA_RS_HIER_PROF: 1 stamps the phases of mode-6 launches (bf16, scale-in 2 on 8, 16 or 32
+// ranks); 2 also drops the scale-in stores, 3 the scale-in loads (garbage output, see dda::common::DdaHierProfKind).
+// The first RCCL_DDA_RS_HIER_PROF_LAUNCHES such launches of a comm are recorded and written at comm teardown to
+// <RCCL_DDA_RS_HIER_PROF_FILE>.r<rank>.{meta,bin}. RCCL_DDA_RS_HIER_PROF_DRAIN=1 adds the per-wave store drain stamp.
+RCCL_PARAM(DdaRsHierProf, "DDA_RS_HIER_PROF", 0);
+RCCL_PARAM(DdaRsHierProfLaunches, "DDA_RS_HIER_PROF_LAUNCHES", 8192);
+RCCL_PARAM(DdaRsHierProfDrain, "DDA_RS_HIER_PROF_DRAIN", 0);
 RCCL_PARAM(DdaRsHierPushSysStore, "DDA_RS_HIER_PUSH_SYS_STORE", 1);
 
 namespace {
@@ -78,6 +90,82 @@ int ddaHierHostSize(const ncclComm* comm) {
     if (info[r].hostHash != info[r - r % size].hostHash) return nRanks;
   }
   return size;
+}
+
+// RCCL_DDA_RS_HIER_PROF records of one comm: launch i's blocks stamp dev + i * stride (stride = the block cap times
+// kDdaHierProfSlots), host-side metadata in launches.
+struct DdaHierProfState {
+  struct Launch {
+    size_t bytes;
+    unsigned grid;
+    bool inPlace;
+  };
+  uint64_t* dev = nullptr;
+  size_t stride = 0;
+  size_t cap = 0;
+  std::vector<Launch> launches;
+};
+std::mutex gDdaHierProfMutex;
+std::unordered_map<const ncclComm*, DdaHierProfState> gDdaHierProf;
+
+// The record for comm's next timed launch, or null once the buffer is full or cannot be allocated.
+uint64_t* ddaHierProfNext(const ncclComm* comm, size_t bytes, unsigned grid, bool inPlace) {
+  std::lock_guard<std::mutex> lock(gDdaHierProfMutex);
+  DdaHierProfState& st = gDdaHierProf[comm];
+  if (st.dev == nullptr && st.cap == 0) {
+    st.cap = static_cast<size_t>(std::max<int64_t>(rcclParamDdaRsHierProfLaunches(), 1));
+    st.stride = static_cast<size_t>(comm->ddaFabricMaxBlocks) * dda::common::kDdaHierProfSlots;
+    const size_t total = st.cap * st.stride * sizeof(uint64_t);
+    if (cudaMalloc(&st.dev, total) != cudaSuccess || cudaMemset(st.dev, 0, total) != cudaSuccess) {
+      WARN("DDA fabric ReduceScatter: phase timing buffer of %zu bytes not allocated", total);
+      st.dev = nullptr;
+      return nullptr;
+    }
+    INFO(NCCL_INIT, "DDA fabric ReduceScatter: phase timing kind %lld, %zu launches, drain %lld",
+         (long long)rcclParamDdaRsHierProf(), st.cap, (long long)rcclParamDdaRsHierProfDrain());
+  }
+  if (st.dev == nullptr || st.launches.size() >= st.cap) return nullptr;
+  uint64_t* rec = st.dev + st.launches.size() * st.stride;
+  st.launches.push_back({bytes, grid, inPlace});
+  return rec;
+}
+
+// Writes comm's records to <RCCL_DDA_RS_HIER_PROF_FILE>.r<rank>.meta (text: a header line, then one line per launch)
+// and .bin (uint64 stamps, launch-major, stride per launch) and frees them.
+void ddaHierProfDump(const ncclComm* comm) {
+  std::lock_guard<std::mutex> lock(gDdaHierProfMutex);
+  auto it = gDdaHierProf.find(comm);
+  if (it == gDdaHierProf.end()) return;
+  DdaHierProfState& st = it->second;
+  if (st.dev != nullptr && !st.launches.empty()) {
+    std::vector<uint64_t> host(st.launches.size() * st.stride);
+    int rateKHz = 0;
+    if (cudaDeviceSynchronize() == cudaSuccess &&
+        cudaMemcpy(host.data(), st.dev, host.size() * sizeof(uint64_t), cudaMemcpyDeviceToHost) == cudaSuccess &&
+        hipDeviceGetAttribute(&rateKHz, hipDeviceAttributeWallClockRate, comm->cudaDev) == hipSuccess) {
+      const char* prefix = getenv("RCCL_DDA_RS_HIER_PROF_FILE");
+      char path[4096];
+      snprintf(path, sizeof(path), "%s.r%d.meta", prefix != nullptr ? prefix : "/tmp/rs_hier_prof", comm->rank);
+      if (FILE* f = fopen(path, "w")) {
+        fprintf(f, "rank %d nRanks %d rateKHz %d slots %d stride %zu launches %zu kind %lld drain %lld\n", comm->rank,
+                comm->nRanks, rateKHz, dda::common::kDdaHierProfSlots, st.stride, st.launches.size(),
+                (long long)rcclParamDdaRsHierProf(), (long long)rcclParamDdaRsHierProfDrain());
+        for (size_t i = 0; i < st.launches.size(); ++i) {
+          fprintf(f, "%zu %zu %u %d\n", i, st.launches[i].bytes, st.launches[i].grid, st.launches[i].inPlace ? 1 : 0);
+        }
+        fclose(f);
+      }
+      snprintf(path, sizeof(path), "%s.r%d.bin", prefix != nullptr ? prefix : "/tmp/rs_hier_prof", comm->rank);
+      if (FILE* f = fopen(path, "wb")) {
+        fwrite(host.data(), sizeof(uint64_t), host.size(), f);
+        fclose(f);
+      }
+    } else {
+      WARN("DDA fabric ReduceScatter: phase timing records of rank %d not read back", comm->rank);
+    }
+  }
+  if (st.dev != nullptr) (void)cudaFree(st.dev);
+  gDdaHierProf.erase(it);
 }
 
 template <typename T>
@@ -164,27 +252,56 @@ static void launchReduceScatterDdaFabricHier(T** d_ipcbuffs, void* recvbuff, siz
   if (mode >= 6 && mode <= 8) {
     const size_t scratchOff = comm->ddaHierRsPrivOffset / sizeof(T);
     const dda::common::DdaHierHalf half = privHalf();
-    if (mode == 6) {
+    const int64_t profKind = rcclParamDdaRsHierProf();
+    uint64_t* profBuf = nullptr;
+    if constexpr (std::is_same_v<T, bf16>) {
+      if (mode == 6 && profKind >= dda::common::kDdaHierProfStamps && profKind <= dda::common::kDdaHierProfNoPull &&
+          scaleIn == 2 && (nRanks == 8 || nRanks == 16 || nRanks == 32)) {
+        const bool inPlace = static_cast<const T*>(sendbuff) + static_cast<size_t>(comm->rank) * recvcount == recvbuff;
+        profBuf = ddaHierProfNext(comm, recvcount * nRanks * sizeof(T), grid.x, inPlace);
+      }
+    }
+    if (profBuf != nullptr) {
+      const dda::common::DdaHierProf prof{profBuf, static_cast<int>(rcclParamDdaRsHierProfDrain())};
+      auto launchProf = [&](auto kind) {
+        launchSized(
+          [](auto s, auto g) {
+            // Only the unrolled sizes are timed; launchSized also instantiates the runtime ones.
+            constexpr int kKind = (decltype(s)::value > 0 && decltype(g)::value > 0) ? decltype(kind)::value
+                                                                                     : dda::common::kDdaHierProfOff;
+            return dda::common::ddaReduceScatterFabricHierPushUp<T, decltype(s)::value, decltype(g)::value, true,
+                                                                 false, false, kKind>;
+          },
+          scratchOff, half, hostSize, prof);
+      };
+      if (profKind == dda::common::kDdaHierProfNoPush) {
+        launchProf(std::integral_constant<int, dda::common::kDdaHierProfNoPush>{});
+      } else if (profKind == dda::common::kDdaHierProfNoPull) {
+        launchProf(std::integral_constant<int, dda::common::kDdaHierProfNoPull>{});
+      } else {
+        launchProf(std::integral_constant<int, dda::common::kDdaHierProfStamps>{});
+      }
+    } else if (mode == 6) {
       launchSized(
         [](auto s, auto g) {
           return dda::common::ddaReduceScatterFabricHierPushUp<T, decltype(s)::value, decltype(g)::value, true, false,
                                                                false>;
         },
-        scratchOff, half, hostSize);
+        scratchOff, half, hostSize, dda::common::DdaHierProf{});
     } else if (mode == 7) {
       launchSized(
         [](auto s, auto g) {
           return dda::common::ddaReduceScatterFabricHierPushUp<T, decltype(s)::value, decltype(g)::value, true, true,
                                                                false>;
         },
-        scratchOff, half, hostSize);
+        scratchOff, half, hostSize, dda::common::DdaHierProf{});
     } else {
       launchSized(
         [](auto s, auto g) {
           return dda::common::ddaReduceScatterFabricHierPushUp<T, decltype(s)::value, decltype(g)::value, true, false,
                                                                true>;
         },
-        scratchOff, half, hostSize);
+        scratchOff, half, hostSize, dda::common::DdaHierProf{});
     }
     return;
   }
@@ -194,7 +311,7 @@ static void launchReduceScatterDdaFabricHier(T** d_ipcbuffs, void* recvbuff, siz
         return dda::common::ddaReduceScatterFabricHierPushUp<T, decltype(s)::value, decltype(g)::value, false, false,
                                                              false>;
       },
-      size_t{0}, dda::common::DdaHierHalf{}, hostSize);
+      size_t{0}, dda::common::DdaHierHalf{}, hostSize, dda::common::DdaHierProf{});
     return;
   }
   const unsigned pieces = static_cast<unsigned>(std::max<int64_t>(rcclParamDdaRsHierPieces(), 1));
@@ -309,6 +426,7 @@ static ncclResult_t ncclReduceScatterDdaFabricTyped(const void* sendbuff, void* 
 } // namespace
 
 ncclResult_t ncclReduceScatterDdaFabricHierDrain(ncclComm* comm) {
+  if (comm != nullptr) ddaHierProfDump(comm);
   // Mode 5 skips the closing comm sync, so a peer may still load this rank's private region after this rank's last
   // launch. Every rank finishes its own work, then waits for all ranks to do the same before the region is freed.
   if (comm == nullptr || comm->ddaHierRsPrivCalls == 0 || comm->bootstrap == nullptr ||

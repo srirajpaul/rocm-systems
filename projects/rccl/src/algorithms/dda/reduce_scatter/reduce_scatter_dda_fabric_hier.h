@@ -363,6 +363,35 @@ __launch_bounds__(512)
   barrier.syncOnSameBlockIdx<true /* hasPreviousMemAccess */, false /* hasSubsequentMemAccess */>();
 }
 
+// Phase timing of ddaReduceScatterFabricHierPushUp (measurement only, RCCL_DDA_RS_HIER_PROF). PROF selects:
+//   kDdaHierProfOff    no stamps (the production kernel).
+//   kDdaHierProfStamps stamps only, same work.
+//   kDdaHierProfNoPush scale-in loads and adds, but no partial is stored (the sums fold into one recvbuff store per
+//                      thread): the cost of the pull + reduce step alone. Output is garbage.
+//   kDdaHierProfNoPull scale-in stores the partials, but loads nothing (stores sendbuff's row of the own shard): the
+//                      cost of the push step alone. Output is garbage.
+// Block b of a launch writes kDdaHierProfSlots wall_clock64() stamps at buf + b * kDdaHierProfSlots (DdaHierProfSlot).
+// An "End" stamp is the latest wave of the block to leave the phase, "EndMin" the earliest; the sync stamps are
+// thread 0 leaving the sync. With drain set, every wave waits for its stores to complete after scale-in and stamps
+// kDdaHierProfMainDrained (the barrier's release would wait for them anyway).
+enum DdaHierProfKind { kDdaHierProfOff = 0, kDdaHierProfStamps = 1, kDdaHierProfNoPush = 2, kDdaHierProfNoPull = 3 };
+enum DdaHierProfSlot {
+  kDdaHierProfEntry = 0,
+  kDdaHierProfStageEnd,
+  kDdaHierProfSync1End,
+  kDdaHierProfMainEndMin,
+  kDdaHierProfMainEnd,
+  kDdaHierProfMainDrained,
+  kDdaHierProfSync2End,
+  kDdaHierProfUpEnd,
+  kDdaHierProfSlots
+};
+constexpr int kDdaHierProfMaxWaves = 16;
+struct DdaHierProf {
+  uint64_t* buf;
+  int drain;
+};
+
 // Scale-in by loads (or, with PUSH_IN, stores), scale-up by stores. Rank r = pkg * S + tile (S = scaleIn); its
 // scratch slots, from element scratchOff of every rank's buffer, are:
 //   slot g * S + t, t != tile: shard g * S + t of this rank, staged for package peer t to load; with PUSH_IN, shard
@@ -387,14 +416,49 @@ __launch_bounds__(512)
 // owner on another host stays in this rank's slot of that owner's shard (g * S + tile), and the owner loads it in
 // scale-up. In this rank's scratch, near packages' slots then hold partials stored here and far packages' slots this
 // rank's partials for them, so the two never share a slot.
-template <typename T, int SCALE_IN_CT, int NGROUPS_CT, bool PRIVATE, bool PUSH_IN, bool FAR_PULL>
+template <typename T, int SCALE_IN_CT, int NGROUPS_CT, bool PRIVATE, bool PUSH_IN, bool FAR_PULL,
+          int PROF = kDdaHierProfOff>
 #if defined(USE_ROCM)
 __launch_bounds__(512)
 #endif
   __global__
   void ddaReduceScatterFabricHierPushUp(T* const* __restrict__ ipcbuffs, T* __restrict__ recvbuff, size_t count,
                                         const T* __restrict__ sendbuff, int selfRank, int nRanks, int scaleInRt,
-                                        size_t scratchBase, DdaHierHalf half, int hostSize, FabricGpuBarrier barrier) {
+                                        size_t scratchBase, DdaHierHalf half, int hostSize, DdaHierProf prof,
+                                        FabricGpuBarrier barrier) {
+  static_assert(PROF == kDdaHierProfOff || (PRIVATE && !PUSH_IN && !FAR_PULL), "phase timing is for mode 6 only");
+  // Per-wave stamps (lane 0), reduced by thread 0 after the next block sync. Slot w: 0 stage end, 1 scale-in end,
+  // 2 scale-in drained, 3 scale-up end.
+  [[maybe_unused]] __shared__ uint64_t profWave[4][kDdaHierProfMaxWaves];
+  [[maybe_unused]] const int profW = threadIdx.x / warpSize;
+  [[maybe_unused]] const int profNWaves = min(static_cast<int>((blockDim.x + warpSize - 1) / warpSize),
+                                              kDdaHierProfMaxWaves);
+  [[maybe_unused]] uint64_t* const profBlock = prof.buf + static_cast<size_t>(blockIdx.x) * kDdaHierProfSlots;
+  auto profStampWave = [&](int w) {
+    if constexpr (PROF != kDdaHierProfOff) {
+      if (threadIdx.x % warpSize == 0 && profW < kDdaHierProfMaxWaves) profWave[w][profW] = wall_clock64();
+    }
+  };
+  auto profStamp = [&](int s) {
+    if constexpr (PROF != kDdaHierProfOff) {
+      if (threadIdx.x == 0) profBlock[s] = wall_clock64();
+    }
+  };
+  // Thread 0, after a block sync that follows every wave's profStampWave(w).
+  auto profWaves = [&](int w, int sMax, int sMin) {
+    if constexpr (PROF != kDdaHierProfOff) {
+      if (threadIdx.x == 0) {
+        uint64_t hi = profWave[w][0], lo = profWave[w][0];
+        for (int i = 1; i < profNWaves; ++i) {
+          hi = profWave[w][i] > hi ? profWave[w][i] : hi;
+          lo = profWave[w][i] < lo ? profWave[w][i] : lo;
+        }
+        profBlock[sMax] = hi;
+        if (sMin >= 0) profBlock[sMin] = lo;
+      }
+    }
+  };
+  profStamp(kDdaHierProfEntry);
   const uint32_t halfCell = ddaHierHalfCell(half);
   const size_t scratchOff = scratchBase + (halfCell & 1) * half.halfElems;
   static_assert(is_supported_type_v<T>, "dda: unsupported element type");
@@ -461,6 +525,7 @@ __launch_bounds__(512)
       }
     }
   }
+  profStampWave(0);
   if constexpr (PRIVATE) {
     barrier.syncGroupOnSameBlockIdx<true /* hasPreviousMemAccess */, true /* hasSubsequentMemAccess */>(pkgFirst, 1,
                                                                                                         scaleIn);
@@ -510,7 +575,49 @@ __launch_bounds__(512)
       srcOf[k] = isNear(g) ? self + slot(g, tile, 0) : owner + slot(pkg, tile, 0);
     }
   }
-  if constexpr (SCALE_IN_CT > 0 && NGROUPS_CT > 0) {
+  profStamp(kDdaHierProfSync1End);
+  profWaves(0, kDdaHierProfStageEnd, -1);
+  if constexpr (PROF == kDdaHierProfNoPush) {
+    static_assert(SCALE_IN_CT > 0 && NGROUPS_CT > 0, "phase timing variants need the unrolled kernel");
+    uint4 fold{0, 0, 0, 0};
+    for (size_t idx = idxStart; idx < count; idx += idxStride) {
+      uint4 sum[NGROUPS_CT];
+      uint4 peer[NGROUPS_CT][SCALE_IN_CT];
+#pragma unroll
+      for (int k = 0; k < NGROUPS_CT; ++k) {
+        sum[k] = reinterpret_cast<const uint4*>(&sendbuff[slot(ownerOf(k), tile, idx)])[0];
+#pragma unroll
+        for (int t = 0; t < SCALE_IN_CT; ++t) {
+          if (t != tile) {
+            peer[k][t] = loadPeerCopy(ownerOf(k), t, idx);
+          }
+        }
+      }
+#pragma unroll
+      for (int k = 0; k < NGROUPS_CT; ++k) {
+#pragma unroll
+        for (int t = 0; t < SCALE_IN_CT; ++t) {
+          if (t != tile) {
+            sum[k] = vecElementAdd<T>(sum[k], peer[k][t]);
+          }
+        }
+        fold.x ^= sum[k].x;
+        fold.y ^= sum[k].y;
+        fold.z ^= sum[k].z;
+        fold.w ^= sum[k].w;
+      }
+    }
+    if (idxStart < count) *reinterpret_cast<uint4*>(&recvbuff[idxStart]) = fold;
+  } else if constexpr (PROF == kDdaHierProfNoPull) {
+    static_assert(SCALE_IN_CT > 0 && NGROUPS_CT > 0, "phase timing variants need the unrolled kernel");
+    for (size_t idx = idxStart; idx < count; idx += idxStride) {
+      const uint4 v{static_cast<uint32_t>(idx), 0, 0, 0};
+#pragma unroll
+      for (int k = 0; k < NGROUPS_CT; ++k) {
+        storePartial(ownerOf(k), idx, v);
+      }
+    }
+  } else if constexpr (SCALE_IN_CT > 0 && NGROUPS_CT > 0) {
     // A row loads every input before its first store, as in ddaReduceScatterFabricHier's scale-in.
     for (size_t idx = idxStart; idx < count; idx += idxStride) {
       uint4 sum[NGROUPS_CT];
@@ -559,8 +666,22 @@ __launch_bounds__(512)
       }
     }
   }
+  profStampWave(1);
+  if constexpr (PROF != kDdaHierProfOff) {
+    if (prof.drain) {
+#if defined(__gfx1250__)
+      asm volatile("s_wait_storecnt 0x0" ::: "memory");
+#else
+      __threadfence_system();
+#endif
+    }
+  }
+  profStampWave(2);
   barrier.syncGroupOnSameBlockIdx<true /* hasPreviousMemAccess */, true /* hasSubsequentMemAccess */>(tile, scaleIn,
                                                                                                       nGroups);
+  profStamp(kDdaHierProfSync2End);
+  profWaves(1, kDdaHierProfMainEnd, kDdaHierProfMainEndMin);
+  profWaves(2, kDdaHierProfMainDrained, -1);
 
   if constexpr (FAR_PULL && SCALE_IN_CT > 0 && NGROUPS_CT > 0) {
     for (size_t idx = idxStart; idx < count; idx += idxStride) {
@@ -592,6 +713,11 @@ __launch_bounds__(512)
       }
       *reinterpret_cast<uint4*>(&recvbuff[idx]) = sum;
     }
+  }
+  profStampWave(3);
+  if constexpr (PROF != kDdaHierProfOff) {
+    __syncthreads();
+    profWaves(3, kDdaHierProfUpEnd, -1);
   }
 
   if constexpr (!PRIVATE) {
