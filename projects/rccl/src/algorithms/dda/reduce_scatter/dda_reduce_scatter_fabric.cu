@@ -48,6 +48,9 @@ RCCL_PARAM(DdaRsHierMinBytes, "DDA_RS_HIER_MIN_BYTES", (int64_t)16 * 1024 * 1024
 // the same on every rank.
 RCCL_PARAM(DdaRsHierMode, "DDA_RS_HIER_MODE", 0);
 RCCL_PARAM(DdaRsHierPieces, "DDA_RS_HIER_PIECES", 4);
+// RCCL_DDA_RS_HIER_BLOCKS: grid of the hierarchical kernel, 0 (default) = automatic (see kDdaRsHierMinBlocks).
+RCCL_PARAM(DdaRsHierBlocks, "DDA_RS_HIER_BLOCKS", 0);
+constexpr int kDdaRsHierMinBlocks = 128;
 RCCL_PARAM(DdaRsHierPushSysStore, "DDA_RS_HIER_PUSH_SYS_STORE", 1);
 
 namespace {
@@ -94,6 +97,8 @@ static void launchReduceScatterDdaFabricHier(T** d_ipcbuffs, void* recvbuff, siz
       launch(kernelFor(std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{}));
     } else if (scaleIn == 2 && nRanks == 16) {
       launch(kernelFor(std::integral_constant<int, 2>{}, std::integral_constant<int, 8>{}));
+    } else if (scaleIn == 2 && nRanks == 32) {
+      launch(kernelFor(std::integral_constant<int, 2>{}, std::integral_constant<int, 16>{}));
     } else if (scaleIn == 2) {
       launch(kernelFor(std::integral_constant<int, 2>{}, std::integral_constant<int, 0>{}));
     } else {
@@ -233,7 +238,18 @@ static ncclResult_t ncclReduceScatterDdaFabricTyped(const void* sendbuff, void* 
   }
 
   // At most the block cap chosen at init (barrier flag buffer is sized for it).
-  const int nBlocksMax = rcclDdaFabricVmmBlocks(comm);
+  // The hierarchical kernel moves up to nRanks - scaleIn shards of stores per rank, so it wants more blocks than the
+  // rank-scaled cap of the flat kernel gives at 32 ranks (64). Mode 6, 32 ranks, 256 MiB: 715 us at 64 blocks, 562 us
+  // at 96 (the block cap on H13).
+  const bool hier = rcclParamDdaRsHier() && comm->ddaHierScaleIn > 0 &&
+                    totalCount * sizeof(T) > static_cast<size_t>(rcclParamDdaRsHierMinBytes());
+  int nBlocksMax = rcclDdaFabricVmmBlocks(comm);
+  if (hier) {
+    nBlocksMax = std::max(nBlocksMax, std::min(kDdaRsHierMinBlocks, comm->ddaFabricMaxBlocks));
+  }
+  if (rcclParamDdaRsHierBlocks() > 0) {
+    nBlocksMax = static_cast<int>(std::min<int64_t>(rcclParamDdaRsHierBlocks(), comm->ddaFabricMaxBlocks));
+  }
   // For reduce-scatter we use recvcount for grid calculation since each rank
   // processes its own shard.
   auto gridBlock = dda::common::getGridAndBlockDims(recvcount, sizeof(T), nBlocksMax);
@@ -247,7 +263,6 @@ static ncclResult_t ncclReduceScatterDdaFabricTyped(const void* sendbuff, void* 
   T** d_ipcbuffs = reinterpret_cast<T**>(peerPtrsDev);
 
   // The hierarchical kernels read sendbuff themselves, so they skip the scratch pre-copy.
-  const bool hier = rcclParamDdaRsHier() && totalCount * sizeof(T) > static_cast<size_t>(rcclParamDdaRsHierMinBytes());
   const int scaleIn = hier ? comm->ddaHierScaleIn : 0;
   if (scaleIn > 0) {
     INFO(NCCL_COLL,
