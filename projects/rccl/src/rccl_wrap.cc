@@ -121,6 +121,11 @@ RCCL_PARAM(DdaLL128Threshold, "DDA_LL128_THRESHOLD", kDdaThresholdUnset);
 RCCL_PARAM(DdaBc, "DDA_BC", kDdaThresholdUnset);
 // Development only: lets Broadcast LL run on the single-node IPC DDA path (e.g. gfx950).
 RCCL_PARAM(DdaBcAllowIpc, "DDA_BC_ALLOW_IPC", 0);
+// Hierarchical DDA ReduceScatter on partitioned gfx1250 cards. Off by default; on, the tier runs above MIN_BYTES
+// (exclusive) up to MAX_BYTES (0 = what the DDA scratch can stage below the kernel's flags and slots).
+RCCL_PARAM(DdaRsHier, "DDA_RS_HIER", 0);
+RCCL_PARAM(DdaRsHierMinBytes, "DDA_RS_HIER_MIN_BYTES", 0);
+RCCL_PARAM(DdaRsHierMaxBytes, "DDA_RS_HIER_MAX_BYTES", 0);
 // When set, bypass the per-arch tuning table entirely and use base-commit
 // env-var defaults for all thresholds (DDA, CE, symMaxR2).  Useful for
 // isolating arch-table effects without rebuilding.
@@ -1037,6 +1042,9 @@ ncclResult_t rcclGetAlgoName(int algo, const char** algoName) {
       break;
     case rcclAddonAlgos_t::RCCL_DDA_IPC:
       *algoName = "DDA-IPC";
+      break;
+    case rcclAddonAlgos_t::RCCL_DDA_FABRIC_HIER:
+      *algoName = "DDA-Hier";
       break;
     case rcclAddonAlgos_t::RCCL_GIN_SDMA:
       *algoName = "GIN-SDMA";
@@ -2784,7 +2792,10 @@ ncclResult_t rcclSelectReduceScatter(struct ncclComm* comm, const void* sendbuff
     // enters only when symk is unavailable. LL and LL128 have Blocks helpers, so the other tiers report 0.
     const size_t rsDdaVmmMax =
       rcclDdaVmmThresholdCtxTab(archTable, ncclFuncReduceScatter, rsWinRegType, /*graphMode=*/false, comm->nRanks);
-    const size_t rsDdaEntryMax = rcclDdaEntryThresholdTab(archTable, ncclFuncReduceScatter, comm->nRanks);
+    // The hierarchical tier runs up to its own cap, so the entry gate must admit it.
+    const size_t rsDdaHierMax = ncclReduceScatterDdaFabricHierMaxBytes(comm);
+    const size_t rsDdaEntryMax =
+      std::max(rcclDdaEntryThresholdTab(archTable, ncclFuncReduceScatter, comm->nRanks), rsDdaHierMax);
     if (!symEligible && rcclDdaEnabled(comm, totalBytes, rsDdaEntryMax, query, "RS")) {
       const bool ddaFabricArch   = IsArchMatch(comm->archName, "gfx1250");
       if (ddaFabricArch) {
@@ -2802,6 +2813,12 @@ ncclResult_t rcclSelectReduceScatter(struct ncclComm* comm, const void* sendbuff
           decision->algo = RCCL_DDA_FABRIC_LL128;
           decision->protocol = NCCL_PROTO_LL128;
           decision->nMaxChannels = ncclReduceScatterDdaFabricLL128Blocks(comm, recvcount, datatype);
+          return rcclSelectDone("RS", query, decision);
+        }
+        if (rsDdaHierMax != 0 && totalBytes > (size_t)rcclParamDdaRsHierMinBytes() && totalBytes <= rsDdaHierMax &&
+            ncclReduceScatterDdaFabricHierEligible(comm, sendbuff, recvbuff, recvcount, datatype, op)) {
+          decision->algo = RCCL_DDA_FABRIC_HIER;
+          decision->nMaxChannels = ncclReduceScatterDdaFabricHierBlocks(comm, recvcount, datatype);
           return rcclSelectDone("RS", query, decision);
         }
         // The entry gate now admits the widest tier, so VMM re-checks its own cap.

@@ -627,6 +627,9 @@ ncclSymkKernelMask ncclSymkMask(struct ncclComm* comm, ncclFunc_t coll, int /*nc
                                 size_t nElts, bool symAligned16B = true, bool ginWindowsUnregistered = false);
 // Whether the hierarchical LSA kernels (AllGather and ReduceScatter) can run on this arch and partition mode.
 bool ncclSymkHierAvailable(struct ncclComm* comm);
+// Ranks per package: consecutive ranks on one physical card, or 0 where the ranks don't form two or more
+// such equal groups.
+int computeHierScaleInSize(struct ncclComm* comm);
 // Packages the hierarchical LSA kernels span on this comm, or 0 where they can't run.
 int ncclSymkHierGroups(struct ncclComm* comm);
 // How many of nBlocks the hierarchical LSA AllGather kernel puts to work; the rest would sit out.

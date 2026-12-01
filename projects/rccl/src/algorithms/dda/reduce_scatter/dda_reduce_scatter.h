@@ -37,6 +37,22 @@ bool ncclReduceScatterDdaFabricEligible(ncclComm* comm, const void* sendbuff, vo
 ncclResult_t ncclReduceScatterDdaFabric(const void* sendbuff, void* recvbuff, size_t recvcount, ncclDataType_t datatype,
                                         ncclRedOp_t op, ncclComm* comm, cudaStream_t stream);
 
+// Hierarchical fabric path for partitioned cards: reduce within a package by loads, then store one
+// partial sum per other package. Its flags and slots take the top of the DDA scratch.
+bool ncclReduceScatterDdaFabricHierEligible(ncclComm* comm, const void* sendbuff, void* recvbuff, size_t recvcount,
+                                            ncclDataType_t datatype, ncclRedOp_t op);
+
+ncclResult_t ncclReduceScatterDdaFabricHier(const void* sendbuff, void* recvbuff, size_t recvcount,
+                                            ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm,
+                                            cudaStream_t stream);
+
+// Most total bytes the hierarchical path takes on this comm; 0 where it is off (RCCL_DDA_RS_HIER=0) or the
+// comm is not hierarchical.
+size_t ncclReduceScatterDdaFabricHierMaxBytes(ncclComm* comm);
+
+// Grid blocks the hierarchical launcher uses for the given operands.
+uint32_t ncclReduceScatterDdaFabricHierBlocks(ncclComm* comm, size_t recvcount, ncclDataType_t datatype);
+
 // LL-protocol fabric path (small-shard fast lane, 16B lines, no barrier).
 bool ncclReduceScatterDdaFabricLLEligible(ncclComm* comm, const void* sendbuff, void* recvbuff, size_t recvcount,
                                           ncclDataType_t datatype, ncclRedOp_t op);

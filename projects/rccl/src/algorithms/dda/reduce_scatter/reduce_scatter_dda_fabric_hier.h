@@ -1,0 +1,237 @@
+/*************************************************************************
+ * Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+ *
+ * Hierarchical DDA reduce-scatter kernel for the fabric/VMM path on partitioned
+ * cards (gfx1250 DPX). It is the symmetric ReduceScatter_HierLsaLDST kernel
+ * (src/device/symmetric/reduce_scatter.cuh) on DDA buffers: peers read each
+ * other's input from the DDA scratch the host stages it into, and the landing
+ * slots and ready/credit flags live in a region at the top of that scratch.
+ *
+ * The host stages into scratch only the input that package peers read; a rank
+ * reads its own copy straight from sendbuff.
+ * See LICENSE.txt for license information.
+ ************************************************************************/
+
+#pragma once
+
+#include "symmetric/data_ops.h"
+
+#include "algorithms/dda/device/dda_kernel_params.h"
+#include "algorithms/dda/fabric/fabric_gpu_barrier.h"
+
+namespace dda::common {
+
+// Threads per block, as the symmetric kernels launch.
+constexpr int kDdaRsHierThreads = 256;
+
+// How the hierarchical ReduceScatter runs reduceBatch: plain loads through the global aperture, the
+// packages' slots written side by side, and each group of sources in flight together.
+struct DdaRsHierBatchMode : ReduceBatchMode {
+  using SrcSpace = GMemApertureTag;
+  static constexpr bool Interleave = true;
+  static constexpr bool Overlap = true;
+};
+
+// Where a rank sits: scaleIn is the package (consecutive ranks on one card), scaleUp the ranks with the
+// same place in every package. ScaleIn is the package size when known at compile time, else 0.
+template <typename T, int ScaleIn>
+struct DdaRsHierGeom {
+  int rank, scaleIn, nGroups, inRank, upRank;
+  size_t nAllElts;
+  // Our package's copies of the input, copy 0 our own: sendbuff for us, staged scratch for the others.
+  // Held in registers when the package size is known, since stores through the slots would otherwise
+  // make every source pointer reload from the peer table.
+  T* copies[ScaleIn > 0 ? ScaleIn : 1];
+  T* const* inPeers;
+  T* selfIn;
+
+  __device__ DdaRsHierGeom(T* const* inPeers_, const T* selfIn_, int rank_, int scaleIn_, int nGroups_,
+                           size_t nAllElts_)
+    : rank(rank_), scaleIn(ScaleIn > 0 ? ScaleIn : scaleIn_), nGroups(nGroups_), nAllElts(nAllElts_),
+      inPeers(inPeers_), selfIn(const_cast<T*>(selfIn_)) {
+    inRank = rank % scaleIn;
+    upRank = rank / scaleIn;
+    if constexpr (ScaleIn > 0) {
+#pragma unroll
+      for (int i = 0; i < ScaleIn; i++) copies[i] = i == 0 ? selfIn : inPeers[copyRank(i)];
+    }
+  }
+
+  // World rank of the package rank i places up from ours, so copy 0 is our own.
+  __device__ __forceinline__ int copyRank(int i) const {
+    int r = inRank + i;
+    if (r >= scaleIn) r -= scaleIn;
+    return upRank * scaleIn + r;
+  }
+  __device__ __forceinline__ T* copy(int i) const {
+    if constexpr (ScaleIn > 0) return copies[i];
+    return i == 0 ? selfIn : inPeers[copyRank(i)];
+  }
+  // Rank of scaleUp s + 1 places up from ours: where our s-th send goes, and whose credits we wait on.
+  __device__ __forceinline__ int peerUp(int s) const {
+    int r = upRank + 1 + s;
+    return r >= nGroups ? r - nGroups : r;
+  }
+  // Rank of scaleUp s + 1 places down from ours: whose send lands in our s-th slot.
+  __device__ __forceinline__ int peerDown(int s) const {
+    int r = upRank - 1 - s;
+    return r < 0 ? r + nGroups : r;
+  }
+  // World rank of the given rank of scaleUp.
+  __device__ __forceinline__ int upWorld(int p) const { return p * scaleIn + inRank; }
+};
+
+// This block's slots for a round on the given world rank, one per other package. Rounds alternate
+// between two sets so senders can store a round while the owners' finishers still read the one before.
+__device__ __forceinline__ char* ddaRsHierSlots(char* const* scratch, size_t slotsOffset, int nGroups, int peerWorld,
+                                                uint64_t round, size_t chunkBytes) {
+  size_t roundBytes = size_t(nGroups - 1) * chunkBytes;
+  return scratch[peerWorld] + slotsOffset + (2 * blockIdx.x + (round & 1)) * roundBytes;
+}
+
+// This block's row of flags on the given world rank.
+__device__ __forceinline__ uint64_t* ddaRsHierFlagRow(char* const* scratch, size_t flagsOffset, int nGroups,
+                                                      int peerWorld) {
+  return (uint64_t*)(scratch[peerWorld] + flagsOffset) + blockIdx.x * ncclSymkRsHierFlagsPerBlock(nGroups);
+}
+
+// Spins until each of the n flags starting at flags reaches target, then orders the caller's later
+// accesses after what their raisers did before raising them.
+__device__ __forceinline__ void ddaRsHierWaitFlags(DdaKernelParams params, uint64_t* flags, int n, uint64_t target) {
+  int spins = 0;
+#pragma unroll 1
+  for (int s = 0; s < n; s++) {
+    cuda::atomic_ref<uint64_t> flag(flags[s]);
+    while (flag.load(cuda::memory_order_relaxed) < target) {
+      if (params.abortSpinTick(spins)) return;
+    }
+  }
+  cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_system);
+}
+
+// A sender's part of a round: for each other package, sums our package's copies of the block its
+// counterpart of us owns and stores that into our slot there.
+template <typename T, int ScaleIn, typename Red>
+__device__ void ddaRsHierSend(DdaRsHierGeom<T, ScaleIn> const& g, Red red, ncclCoopWarpSpan role,
+                              char* const* regions, size_t slotsOffset, size_t lo, uint64_t round, int nElts,
+                              size_t chunkBytes, bool aligned) {
+  reduceBatch</*PostOp=*/false, DdaRsHierBatchMode>(
+    role, /*inPlace=*/false, /*nBatch=*/g.nGroups - 1, nElts, GMemApertureTag(), /*dstAlignMin=*/16,
+    /*getDst=*/
+    [&] __device__(int s) -> T* {
+      return (T*)(ddaRsHierSlots(regions, slotsOffset, g.nGroups, g.upWorld(g.peerUp(s)), round, chunkBytes) +
+                  s * chunkBytes);
+    },
+    red, /*nSrcs=*/g.scaleIn,
+    /*getSrc=*/
+    [&] __device__(int s, int i) -> T* { return g.copy(i) + g.upWorld(g.peerUp(s)) * g.nAllElts + lo; },
+    /*srcPtrCommonMask=*/aligned ? 15u : 0u, /*getSrcPtrMasked=*/[&] __device__(int) -> unsigned { return 0u; });
+}
+
+// A finisher's part of a round: sums our package's copies of our own block with the sums the other
+// packages stored into our slots, and writes that to output with the post-op applied.
+template <typename T, int ScaleIn, typename Red>
+__device__ void ddaRsHierFinish(DdaRsHierGeom<T, ScaleIn> const& g, Red red, ncclCoopWarpSpan role, char const* slots,
+                                T* output, size_t lo, int nElts, size_t chunkBytes, bool aligned) {
+  size_t const slotElts = chunkBytes / sizeof(T);
+  reduceBatch</*PostOp=*/true, DdaRsHierBatchMode>(
+    role, /*inPlace=*/false, /*nBatch=*/1, nElts, GMemApertureTag(), /*dstAlignMin=*/16,
+    /*getDst=*/[&] __device__(int) -> T* { return output + lo; }, red, /*nSrcs=*/g.scaleIn + g.nGroups - 1,
+    /*getSrc=*/
+    [&] __device__(int, int i) -> T* {
+      return i < g.scaleIn ? g.copy(i) + g.rank * g.nAllElts + lo :
+                             (T*)slots + size_t(i - g.scaleIn) * slotElts;
+    },
+    /*srcPtrCommonMask=*/aligned ? 15u : 0u, /*getSrcPtrMasked=*/[&] __device__(int) -> unsigned { return 0u; });
+}
+
+// Two-level ReduceScatter: LD within a package, ST one partial sum per other package, so a block crosses
+// packages once. Sender and finisher warps run concurrently, handing off through double-buffered slots
+// with ready and credit flags. Every rank launches the same grid, and block b handles the same element
+// range of every rank's block, so a block only meets its namesakes on the other ranks.
+template <typename T, int ScaleIn>
+__global__ __launch_bounds__(kDdaRsHierThreads) void ddaReduceScatterFabricHier(
+  // Every rank's scratch: its staged input from 0, its flags at flagsOffset, its slots at slotsOffset. inPeers
+  // and regions are the same read-only table, passed twice: each __restrict__ table keeps its loads from being
+  // redone after every store through a slot pointer, which one shared table does not manage.
+  T* const* __restrict__ inPeers, char* const* __restrict__ regions, const T* selfIn, T* output, size_t nElts,
+  int rank, int scaleIn, int nGroups,
+  uint32_t chunkBytes, size_t flagsOffset, size_t slotsOffset, bool aligned, FabricGpuBarrier barrier,
+  DdaKernelParams params) {
+  using Acc = typename ncclSymkAccumType<FuncSum, T, /*nvls=*/false>::Type;
+  FuncSum<Acc> red(0);
+  size_t const RoundElts = chunkBytes / sizeof(T);
+  DdaRsHierGeom<T, ScaleIn> g(inPeers, selfIn, rank, scaleIn, nGroups, nElts);
+
+  int nPeers = nGroups - 1;
+  uint64_t* flags = ddaRsHierFlagRow(regions, flagsOffset, nGroups, rank);
+  uint64_t* ready = flags;
+  uint64_t* credit = flags + nGroups;
+  // Peers never write the round count, so it carries over from this block's last launch.
+  uint64_t seq = flags[nPeers];
+
+  // Per element, a sender reads every package rank's copy of the block for each other package, and a
+  // finisher reads every package rank's copy of ours plus a slot per other package. Split the warps in
+  // that proportion, keeping at least one of each.
+  int nWarps = blockDim.x / WARP_SIZE;
+  int sendReads = g.scaleIn * nPeers;
+  int allReads = sendReads + g.scaleIn + nPeers;
+  int nSendWarps = min(max((2 * nWarps * sendReads + allReads) / (2 * allReads), 1), nWarps - 1);
+  int warp = threadIdx.x / WARP_SIZE;
+  bool sender = warp < nSendWarps;
+  ncclCoopWarpSpan role(sender ? 0 : nSendWarps, sender ? nSendWarps : nWarps - nSendWarps, sender ? 0 : 1);
+
+  ncclCoopNamedBarrierInit();
+  // Every rank's staged input is in its scratch, and no peer still reads the slots this launch's first
+  // two rounds use.
+  barrier.syncOnSameBlockIdx<true /* hasPreviousMemAccess */, true /* hasSubsequentMemAccess */>();
+
+  // Same split as the symmetric scheduler's: whole 1 KiB cells, the same count to each block.
+  size_t const cellElts = 1024 / sizeof(T);
+  size_t const cellsPerBlock = (((nElts + cellElts - 1) / cellElts) + gridDim.x - 1) / gridDim.x;
+  size_t lo = min(blockIdx.x * cellsPerBlock * cellElts, nElts);
+  size_t const hi = min(lo + cellsPerBlock * cellElts, nElts);
+  uint64_t round = 0;
+#pragma unroll 1
+  for (; lo < hi; lo += RoundElts, round++) {
+    int n = int(min(RoundElts, hi - lo));
+    if (sender) {
+      // The opening barrier frees the slots for this launch's first two rounds. After that, a round's
+      // slots last held the round two back, which each owner credits once it has read it.
+      if (round >= 2) {
+        if (role.thread_rank() == 0) ddaRsHierWaitFlags(params, credit, nPeers, seq + round - 1);
+        role.sync();
+      }
+      ddaRsHierSend(g, red, role, regions, slotsOffset, lo, round, n, chunkBytes, aligned);
+      role.sync();
+      if (role.thread_rank() == 0) {
+        cuda::atomic_thread_fence(cuda::memory_order_release, cuda::thread_scope_system);
+#pragma unroll 1
+        for (int s = 0; s < nPeers; s++) {
+          cuda::atomic_ref<uint64_t>(ddaRsHierFlagRow(regions, flagsOffset, nGroups, g.upWorld(g.peerUp(s)))[s])
+            .store(seq + round + 1, cuda::memory_order_relaxed);
+        }
+      }
+    } else {
+      char const* slots = ddaRsHierSlots(regions, slotsOffset, nGroups, rank, round, chunkBytes);
+      if (role.thread_rank() == 0) ddaRsHierWaitFlags(params, ready, nPeers, seq + round + 1);
+      role.sync();
+      ddaRsHierFinish(g, red, role, slots, output, lo, n, chunkBytes, aligned);
+      role.sync();
+      if (role.thread_rank() == 0) {
+        cuda::atomic_thread_fence(cuda::memory_order_release, cuda::thread_scope_system);
+#pragma unroll 1
+        for (int s = 0; s < nPeers; s++) {
+          uint64_t* row = ddaRsHierFlagRow(regions, flagsOffset, nGroups, g.upWorld(g.peerDown(s)));
+          cuda::atomic_ref<uint64_t>(row[nGroups + s]).store(seq + round + 1, cuda::memory_order_relaxed);
+        }
+      }
+    }
+  }
+  if (threadIdx.x == 0) flags[nPeers] = seq + round;
+
+  // No rank leaves, and no next launch restages scratch, while a package peer still reads it.
+  barrier.syncOnSameBlockIdx<true /* hasPreviousMemAccess */, false /* hasSubsequentMemAccess */>();
+}
+
+} // namespace dda::common
