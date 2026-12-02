@@ -104,13 +104,13 @@ static __device__ void rsHierWaitFlags(ncclDevComm const& comm, uint64_t* flags,
 
 // Block b on each tile consumes the same [lo, hi) range in each packed shard.
 static __device__ void stageSiblingShards(hip_bfloat16 const* __restrict__ send, hip_bfloat16* __restrict__ scratch,
-                                         int rank, size_t count, size_t lo, size_t hi) {
+                                         int rank, size_t count, size_t lo, size_t hi, int lane, int width) {
   constexpr size_t packElts = sizeof(uint4) / sizeof(hip_bfloat16);
   size_t scalarLo = lo;
   auto src = send + (1 - (rank & 1)) * count;
   if (((uintptr_t(src + lo) | uintptr_t(scratch + lo) | (count * sizeof(*send))) & 15) == 0) {
     scalarLo = hi - (hi - lo) % packElts;
-    for (size_t i = lo + threadIdx.x * packElts; i < scalarLo; i += blockDim.x * packElts) {
+    for (size_t i = lo + lane * packElts; i < scalarLo; i += width * packElts) {
       // Issue one load per shard before consuming any of the four packs.
       using Pack = unsigned int __attribute__((ext_vector_type(4)));
       Pack values[4];
@@ -128,7 +128,7 @@ static __device__ void stageSiblingShards(hip_bfloat16 const* __restrict__ send,
       }
     }
   }
-  for (size_t i = scalarLo + threadIdx.x; i < hi; i += blockDim.x) {
+  for (size_t i = scalarLo + lane; i < hi; i += width) {
 #pragma unroll
     for (int row = 0; row < 4; row++) scratch[row * count + i] = src[2 * row * count + i];
   }
@@ -136,8 +136,8 @@ static __device__ void stageSiblingShards(hip_bfloat16 const* __restrict__ send,
 
 // Two-level ReduceScatter: LD within a package, ST one partial sum per other package, so a block crosses packages once.
 // Sender and finisher warps run concurrently, handing off through double-buffered slots with ready and credit flags.
-template <bool StageInKernel>
-__global__ __launch_bounds__(ncclSymkMaxThreads)
+template <bool StageInKernel, int TailSendWarps = 0, int ExtraStageWarps = 0>
+__global__ __launch_bounds__(ExtraStageWarps == 8 ? 512 : ncclSymkMaxThreads)
 void ddaReduceScatterHier(ncclSymkDevComm kcomm, hip_bfloat16 const* send, hip_bfloat16* recv, void* const* peers,
                           size_t count, size_t cellsPerBlock) {
   int rank = kcomm.devComm.rank;
@@ -178,22 +178,70 @@ void ddaReduceScatterHier(ncclSymkDevComm kcomm, hip_bfloat16 const* send, hip_b
   int allReads = sendReads + scaleIn.nRanks + nPeers;
   int nSendWarps = min(max((2 * nWarps * sendReads + allReads) / (2 * allReads), 1), nWarps - 1);
   int warp = threadIdx.x / WARP_SIZE;
-  bool sender = warp < nSendWarps;
-  ncclCoopWarpSpan role(sender ? 0 : nSendWarps, sender ? nSendWarps : nWarps - nSendWarps, sender ? 0 : 1);
+  static_assert(TailSendWarps == 0 || (StageInKernel && (TailSendWarps == 4 || TailSendWarps == 5)));
+  static_assert(ExtraStageWarps == 0 || (ExtraStageWarps == 8 && StageInKernel && TailSendWarps == 0));
+  bool pipeline = (TailSendWarps != 0 || ExtraStageWarps == 8) && hi - lo > RoundElts;
+  auto localScratch = static_cast<hip_bfloat16*>(peers[rank]);
 
   ncclCoopNamedBarrierInit();
   if constexpr (StageInKernel) {
-    stageSiblingShards(send, static_cast<hip_bfloat16*>(peers[rank]), rank, count, lo, hi);
+    size_t primeHi = pipeline ? lo + RoundElts : hi;
+    stageSiblingShards(send, localScratch, rank, count, lo, primeHi, threadIdx.x, blockDim.x);
     // Publish this block's four slices before the matching sibling block pulls them.
     bar.sync(ncclCoopCta(), cuda::memory_order_acq_rel);
   } else {
     bar.sync(ncclCoopCta(), cuda::memory_order_acquire);
   }
 
+  // The last credit-row word has no scale-up peer. Publish staging progress to the sibling there.
+  auto stageNext = [&] __device__(ncclCoopWarpSpan copy, size_t nextLo, uint64_t round) {
+    stageSiblingShards(send, localScratch, rank, count, nextLo, min(hi, nextLo + RoundElts),
+                       copy.thread_rank(), copy.size());
+    cuda::atomic_thread_fence(cuda::memory_order_release, cuda::thread_scope_system);
+    copy.sync();
+    if (copy.thread_rank() == 0) {
+      int siblingLsa = ncclTeamRankToLsa(comm, scaleIn, scaleIn.rank ^ 1);
+      auto siblingFlags = static_cast<uint64_t*>(ncclGetResourceBufferLsaPointer(comm, flagsBuf, siblingLsa));
+      size_t endOfRow = (blockIdx.x + 1) * ncclSymkRsHierFlagsPerBlock(scaleUp.nRanks);
+      cuda::atomic_ref<uint64_t>(siblingFlags[endOfRow - 1]).store(seq + round + 2, cuda::memory_order_release);
+    }
+  };
+
   uint64_t round = 0;
   NVCC_PRAGMA_UNROLL_DISABLED
   for (; lo < hi; lo += RoundElts, round++) {
     int n = int(min(RoundElts, hi - lo));
+    int sendWarps = nSendWarps;
+    int finishStart = nSendWarps;
+    if constexpr (ExtraStageWarps == 8) {
+      // Warps 0-3 send, 4-7 finish, and 8-15 stage every chunk after the CTA-wide prime.
+      sendWarps = finishStart = 4;
+      if (warp >= 8) {
+        if (hi - lo > RoundElts) stageNext(ncclCoopWarpSpan(8, 8, 2), lo + RoundElts, round);
+        continue;
+      }
+    } else if (pipeline) {
+      if (size_t(n) == hi - lo) {
+        // Publishers and consumers finish their old roles before either span changes.
+        __syncthreads();
+        sendWarps = finishStart = TailSendWarps;
+      } else {
+        sendWarps = 3;
+        finishStart = 5;
+        if (warp >= sendWarps && warp < finishStart) {
+          ncclCoopWarpSpan copy(3, 2, 2);
+          stageNext(copy, lo + RoundElts, round);
+          continue;
+        }
+      }
+    }
+    bool sender = warp < sendWarps;
+    ncclCoopWarpSpan role(sender ? 0 : finishStart, sender ? sendWarps : nWarps - ExtraStageWarps - finishStart,
+                          sender ? 0 : 1);
+    if (pipeline && round != 0) {
+      if (role.thread_rank() == 0) rsHierWaitFlags(comm, credit + nPeers, 1, seq + round + 1);
+      role.sync();
+    }
     if (sender) {
       // The opening barrier frees the slots for this launch's first two rounds. After that, a round's
       // slots last held the round two back, which each owner credits once it has read it.

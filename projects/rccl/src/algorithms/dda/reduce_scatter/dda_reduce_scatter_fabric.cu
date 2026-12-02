@@ -30,6 +30,12 @@ RCCL_PARAM(DdaRsHierCopy, "DDA_RS_HIER_COPY", 0);
 // Total send bytes. Zero keeps the four stream-ordered copies at every size.
 RCCL_PARAM(DdaRsHierKernelCopyMaxBytes, "DDA_RS_HIER_KERNEL_COPY_MAX_BYTES", 16LL << 20);
 
+// For multi-round fused blocks, 4 and 5 select the sender count after the final handoff.
+RCCL_PARAM(DdaRsHierPipelineTailSendWarps, "DDA_RS_HIER_PIPELINE_TAIL_SEND_WARPS", 0);
+
+// Eight extra warps dedicate the upper half of a 512-thread block to staging.
+RCCL_PARAM(DdaRsHierStageWarps, "DDA_RS_HIER_STAGE_WARPS", 0);
+
 namespace {
 
 using nccl_dda_detail::DdaFabricBarrierState;
@@ -59,8 +65,27 @@ static ncclResult_t launchHier(const void* send, void* recv, size_t count, ncclC
   int blocks = divUp(cells, cellsPerBlock);
   auto kcomm = comm->symkState.kcomm;
   kcomm.rsHierChunkSize = ncclSymkRsHierLaunchChunkSize(comm, bytes / blocks);
-  TRACE(NCCL_COLL, "DDA hierarchical ReduceScatter blocks=%d chunk=%u fused=%d", blocks, kcomm.rsHierChunkSize, StageInKernel);
-  hipExtLaunchKernelGGL((dda::hier_rs::ddaReduceScatterHier<StageInKernel>), dim3(blocks), dim3(ncclSymkMaxThreads), 0, stream,
+  auto kernel = dda::hier_rs::ddaReduceScatterHier<StageInKernel>;
+  int tailSendWarps = 0;
+  int threads = ncclSymkMaxThreads;
+  if constexpr (StageInKernel) {
+    if (rcclParamDdaRsHierStageWarps() == 8) {
+      kernel = dda::hier_rs::ddaReduceScatterHier<true, 0, 8>;
+      threads = 512;
+    } else if (cellsPerBlock * NCCL_SYM_KERNEL_CELL_SIZE > kcomm.rsHierChunkSize) {
+      auto requested = rcclParamDdaRsHierPipelineTailSendWarps();
+      if (requested == 4) {
+        kernel = dda::hier_rs::ddaReduceScatterHier<true, 4>;
+        tailSendWarps = 4;
+      } else if (requested == 5) {
+        kernel = dda::hier_rs::ddaReduceScatterHier<true, 5>;
+        tailSendWarps = 5;
+      }
+    }
+  }
+  TRACE(NCCL_COLL, "DDA hierarchical ReduceScatter blocks=%d threads=%d chunk=%u fused=%d tailSendWarps=%d",
+        blocks, threads, kcomm.rsHierChunkSize, StageInKernel, tailSendWarps);
+  hipExtLaunchKernelGGL(kernel, dim3(blocks), dim3(threads), 0, stream,
                         nullptr, rcclTakeAddonStopEvent(comm), 0, kcomm, static_cast<const hip_bfloat16*>(send),
                         static_cast<hip_bfloat16*>(recv), static_cast<void**>(comm->ddaPeerPtrsDev), count, cellsPerBlock);
   CUDACHECK(cudaGetLastError());
