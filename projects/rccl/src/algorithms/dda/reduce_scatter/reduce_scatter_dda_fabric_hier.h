@@ -22,9 +22,11 @@
 namespace dda::common {
 
 // Threads per block that send and finish, as the symmetric kernels launch. Staging overlapped with the
-// rounds adds warps beyond these, up to kDdaRsHierMaxThreads.
+// rounds adds warps beyond these, up to kDdaRsHierMaxThreads. The kernel is built for 256, 512 and 768
+// threads and launched with the smallest that fits: a launch bound above the block costs registers.
 constexpr int kDdaRsHierThreads = 256;
-constexpr int kDdaRsHierMaxThreads = 512;
+constexpr int kDdaRsHierMidThreads = 512;
+constexpr int kDdaRsHierMaxThreads = 768;
 // Threads per warp on gfx1250, for the host to size the extra warps.
 constexpr int kDdaRsHierWarpThreads = 32;
 

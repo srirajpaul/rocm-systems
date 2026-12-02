@@ -25,7 +25,7 @@
 // Where the input is staged into scratch: 0 by plain copies before the kernel, 1 by the kernel's blocks before
 // the rounds, 2 by the kernel's blocks for round 0 and by STAGE_WARPS extra warps per block during the rounds.
 RCCL_PARAM(DdaRsHierStage, "DDA_RS_HIER_STAGE", 2);
-RCCL_PARAM(DdaRsHierStageWarps, "DDA_RS_HIER_STAGE_WARPS", 8);
+RCCL_PARAM(DdaRsHierStageWarps, "DDA_RS_HIER_STAGE_WARPS", 16);
 
 namespace {
 
@@ -122,12 +122,14 @@ static ncclResult_t ncclReduceScatterDdaFabricHierTyped(const void* sendbuff, vo
        nRanks, recvcount, l.scaleIn, l.nGroups, nBlocks, nThreads, chunkBytes, stage);
 
   const hipEvent_t stopEvent = rcclTakeAddonStopEvent(comm);
-  constexpr int kNarrow = dda::common::kDdaRsHierThreads, kWide = dda::common::kDdaRsHierMaxThreads;
-  const bool wide = nThreads > kNarrow;
-  auto kernel = l.scaleIn == 2 ? (wide ? dda::common::ddaReduceScatterFabricHier<T, 2, kWide> :
-                                         dda::common::ddaReduceScatterFabricHier<T, 2, kNarrow>) :
-                                 (wide ? dda::common::ddaReduceScatterFabricHier<T, 0, kWide> :
-                                         dda::common::ddaReduceScatterFabricHier<T, 0, kNarrow>);
+  constexpr int kNarrow = dda::common::kDdaRsHierThreads, kMid = dda::common::kDdaRsHierMidThreads,
+                kWide = dda::common::kDdaRsHierMaxThreads;
+#define DDA_RS_HIER_PICK(S)                                                                                         \
+  (nThreads <= kNarrow ? dda::common::ddaReduceScatterFabricHier<T, S, kNarrow> :                                  \
+   nThreads <= kMid    ? dda::common::ddaReduceScatterFabricHier<T, S, kMid> :                                     \
+                         dda::common::ddaReduceScatterFabricHier<T, S, kWide>)
+  auto kernel = l.scaleIn == 2 ? DDA_RS_HIER_PICK(2) : DDA_RS_HIER_PICK(0);
+#undef DDA_RS_HIER_PICK
   // The scratch table goes in twice, once per kernel role (see the kernel).
   T* const* inPeers = reinterpret_cast<T* const*>(comm->ddaPeerPtrsDev);
   char* const* regions = reinterpret_cast<char* const*>(comm->ddaPeerPtrsDev);
