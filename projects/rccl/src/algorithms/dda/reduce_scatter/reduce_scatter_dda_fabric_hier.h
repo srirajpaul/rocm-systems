@@ -38,7 +38,8 @@ __host__ __device__ constexpr int ddaRsHierFlagsPerBlock(int nGroups, int scaleI
 enum DdaRsHierStage : int {
   kDdaRsHierStageHost = 0,    // the host copies it before the launch
   kDdaRsHierStageFirst = 1,   // every warp copies the block's whole range before the rounds
-  kDdaRsHierStageOverlap = 2, // every warp copies round 0, then extra warps copy the rest during the rounds
+  kDdaRsHierStageOverlap = 2, // every warp copies round 0, then extra warps copy the rest during the rounds;
+                              // their counts publish every round, so the kernel skips the opening barrier
 };
 
 // How the hierarchical ReduceScatter runs reduceBatch: plain loads through the global aperture, the
@@ -248,24 +249,31 @@ __global__ __launch_bounds__(MaxThreads) void ddaReduceScatterFabricHier(
   size_t lo = min(blockIdx.x * cellsPerBlock * cellElts, nElts);
   size_t const hi = min(lo + cellsPerBlock * cellElts, nElts);
 
-  // With staging overlapped, the barrier publishes round 0 and the staged counts the rest.
-  size_t const firstHi = stage == kDdaRsHierStageOverlap ? min(lo + RoundElts, hi) : hi;
+  // With staging overlapped, every warp copies round 0, the staging warps copy the rest, and their counts
+  // publish every round, round 0 included: they raise it after the block-wide sync that follows this copy.
+  bool const overlap = stage == kDdaRsHierStageOverlap;
+  size_t const firstHi = overlap ? min(lo + RoundElts, hi) : hi;
   if (stage != kDdaRsHierStageHost) {
     ddaRsHierStageRange(inPeers[rank], selfIn, nElts, lo, firstHi, rank, g.scaleIn, g.scaleIn * nGroups, aligned,
                         threadIdx.x, blockDim.x);
   }
   ncclCoopNamedBarrierInit();
   // Every rank's staged input is in its scratch, and no peer still reads the slots this launch's first
-  // two rounds use.
-  barrier.syncOnSameBlockIdx<true /* hasPreviousMemAccess */, true /* hasSubsequentMemAccess */>();
+  // two rounds use. With staging overlapped the counts see to the first and the last launch's closing barrier
+  // to the second, so the opening barrier would only cost a round trip.
+  if (!overlap) barrier.syncOnSameBlockIdx<true /* hasPreviousMemAccess */, true /* hasSubsequentMemAccess */>();
 
   uint64_t round = 0;
   if (stager) {
-    // Stage rounds 1 on, telling each other rank of our package after each one; it reads them from us.
+    // Stage each round past what every warp copied, telling each other rank of our package after each one;
+    // it reads them from us.
 #pragma unroll 1
-    for (lo += RoundElts, round = 1; lo < hi; lo += RoundElts, round++) {
-      ddaRsHierStageRange(inPeers[rank], selfIn, nElts, lo, min(lo + RoundElts, hi), rank, g.scaleIn,
-                          g.scaleIn * nGroups, aligned, role.thread_rank(), role.size());
+    for (; lo < hi; lo += RoundElts, round++) {
+      size_t const from = max(lo, firstHi), to = min(lo + RoundElts, hi);
+      if (from < to) {
+        ddaRsHierStageRange(inPeers[rank], selfIn, nElts, from, to, rank, g.scaleIn, g.scaleIn * nGroups, aligned,
+                            role.thread_rank(), role.size());
+      }
       role.sync();
       if (role.thread_rank() == 0) {
         cuda::atomic_thread_fence(cuda::memory_order_release, cuda::thread_scope_system);
@@ -280,14 +288,14 @@ __global__ __launch_bounds__(MaxThreads) void ddaReduceScatterFabricHier(
     }
     lo = hi;
   }
-  bool const waitStaged = stage == kDdaRsHierStageOverlap;
+  bool const waitStaged = overlap;
 #pragma unroll 1
   for (; lo < hi; lo += RoundElts, round++) {
     int n = int(min(RoundElts, hi - lo));
     if (sender) {
-      // The opening barrier frees the slots for this launch's first two rounds. After that, a round's
-      // slots last held the round two back, which each owner credits once it has read it.
-      if (round >= 2 || (waitStaged && round >= 1)) {
+      // The slots for this launch's first two rounds are free (see the opening barrier). After that, a
+      // round's slots last held the round two back, which each owner credits once it has read it.
+      if (round >= 2 || waitStaged) {
         if (role.thread_rank() == 0) {
           if (round >= 2) ddaRsHierWaitFlags(params, credit, nPeers, seq + round - 1);
           if (waitStaged) ddaRsHierWaitFlags(params, staged, g.scaleIn - 1, seq + round + 1);
@@ -308,7 +316,7 @@ __global__ __launch_bounds__(MaxThreads) void ddaReduceScatterFabricHier(
       char const* slots = ddaRsHierSlots(regions, slotsOffset, nGroups, rank, round, chunkBytes);
       if (role.thread_rank() == 0) {
         ddaRsHierWaitFlags(params, ready, nPeers, seq + round + 1);
-        if (waitStaged && round >= 1) ddaRsHierWaitFlags(params, staged, g.scaleIn - 1, seq + round + 1);
+        if (waitStaged) ddaRsHierWaitFlags(params, staged, g.scaleIn - 1, seq + round + 1);
       }
       role.sync();
       ddaRsHierFinish(g, red, role, slots, output, lo, n, chunkBytes, aligned);
