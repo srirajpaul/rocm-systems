@@ -104,33 +104,39 @@ static __device__ void rsHierWaitFlags(ncclDevComm const& comm, uint64_t* flags,
 
 // Block b on each tile consumes the same [lo, hi) range in each packed shard.
 static __device__ void stageSiblingShards(hip_bfloat16 const* __restrict__ send, hip_bfloat16* __restrict__ scratch,
-                                         int rank, size_t count, size_t lo, size_t hi, int lane, int width) {
+                                         int rank, int shardCount, size_t count, size_t lo, size_t hi, int lane, int width) {
   constexpr size_t packElts = sizeof(uint4) / sizeof(hip_bfloat16);
   size_t scalarLo = lo;
   auto src = send + (1 - (rank & 1)) * count;
   if (((uintptr_t(src + lo) | uintptr_t(scratch + lo) | (count * sizeof(*send))) & 15) == 0) {
     scalarLo = hi - (hi - lo) % packElts;
     for (size_t i = lo + lane * packElts; i < scalarLo; i += width * packElts) {
-      // Issue one load per shard before consuming any of the four packs.
       using Pack = unsigned int __attribute__((ext_vector_type(4)));
-      Pack values[4];
+      int first = 0;
+      for (; first + 4 <= shardCount; first += 4) {
+        Pack values[4];
 #pragma unroll
-      for (int row = 0; row < 4; row++) {
-        values[row] = *reinterpret_cast<Pack const*>(src + 2 * row * count + i);
-      }
+        for (int row = 0; row < 4; row++) {
+          values[row] = *reinterpret_cast<Pack const*>(src + 2 * (first + row) * count + i);
+        }
 #if defined(__gfx1250__) || defined(__gfx1250_strict__)
-      // Keep the scheduler from sinking a shard load past the previous shard's store.
-      asm volatile("" : "+v"(values[0]), "+v"(values[1]), "+v"(values[2]), "+v"(values[3]));
+        // Keep the scheduler from sinking a shard load past the previous shard's store.
+        asm volatile("" : "+v"(values[0]), "+v"(values[1]), "+v"(values[2]), "+v"(values[3]));
 #endif
 #pragma unroll
-      for (int row = 0; row < 4; row++) {
-        *reinterpret_cast<Pack*>(scratch + row * count + i) = values[row];
+        for (int row = 0; row < 4; row++) {
+          *reinterpret_cast<Pack*>(scratch + (first + row) * count + i) = values[row];
+        }
+      }
+      // A communicator can have any number of complete pairs, including fewer than four.
+      for (; first < shardCount; first++) {
+        *reinterpret_cast<Pack*>(scratch + first * count + i) =
+          *reinterpret_cast<Pack const*>(src + 2 * first * count + i);
       }
     }
   }
   for (size_t i = scalarLo + lane; i < hi; i += width) {
-#pragma unroll
-    for (int row = 0; row < 4; row++) scratch[row * count + i] = src[2 * row * count + i];
+    for (int row = 0; row < shardCount; row++) scratch[row * count + i] = src[2 * row * count + i];
   }
 }
 
@@ -141,7 +147,7 @@ __global__ __launch_bounds__(ExtraStageWarps == 8 ? 512 : ncclSymkMaxThreads)
 void ddaReduceScatterHier(ncclSymkDevComm kcomm, hip_bfloat16 const* send, hip_bfloat16* recv, void* const* peers,
                           size_t count, size_t cellsPerBlock) {
   int rank = kcomm.devComm.rank;
-  // Scale-up destinations have our parity. Our sibling stages the matching four shards.
+  // Scale-up destinations have our parity. Our sibling stages the matching shards.
   auto sibling = static_cast<hip_bfloat16*>(peers[rank ^ 1]);
   size_t blockElts = cellsPerBlock * (NCCL_SYM_KERNEL_CELL_SIZE / sizeof(hip_bfloat16));
   size_t lo = blockIdx.x * blockElts;
@@ -160,7 +166,9 @@ void ddaReduceScatterHier(ncclSymkDevComm kcomm, hip_bfloat16 const* send, hip_b
   ncclTeam lsa = ncclTeamLsa(comm);
   ncclTeam scaleIn = ncclTeamInnerFactor(lsa, kcomm.hierScaleInSize);
   ncclTeam scaleUp = ncclTeamOuterFactor(lsa, kcomm.hierScaleInSize);
-  int nPeers = scaleUp.nRanks - 1;
+  // There is one packed shard per destination in this tile's scale-up team.
+  int shardCount = scaleUp.nRanks;
+  int nPeers = shardCount - 1;
   ncclDevResourceHandle slotsBuf = kcomm.rsHierSlots;
   ncclDevResourceHandle flagsBuf = kcomm.rsHierFlags;
   uint64_t* flags = (uint64_t*)ncclGetResourceBufferLocalPointer(comm, flagsBuf) +
@@ -184,8 +192,8 @@ void ddaReduceScatterHier(ncclSymkDevComm kcomm, hip_bfloat16 const* send, hip_b
   ncclCoopNamedBarrierInit();
   if constexpr (StageInKernel) {
     size_t primeHi = ExtraStageWarps == 8 ? min(hi, lo + RoundElts) : hi;
-    stageSiblingShards(send, localScratch, rank, count, lo, primeHi, threadIdx.x, blockDim.x);
-    // Publish this block's four slices before the matching sibling block pulls them.
+    stageSiblingShards(send, localScratch, rank, shardCount, count, lo, primeHi, threadIdx.x, blockDim.x);
+    // Publish this block's slices before the matching sibling block pulls them.
     bar.sync(ncclCoopCta(), cuda::memory_order_acq_rel);
   } else {
     bar.sync(ncclCoopCta(), cuda::memory_order_acquire);
@@ -201,7 +209,7 @@ void ddaReduceScatterHier(ncclSymkDevComm kcomm, hip_bfloat16 const* send, hip_b
         size_t nextLo = lo + RoundElts;
         if (nextLo < hi) {
           ncclCoopWarpSpan copy(8, 8, 2);
-          stageSiblingShards(send, localScratch, rank, count, nextLo, min(hi, nextLo + RoundElts),
+          stageSiblingShards(send, localScratch, rank, shardCount, count, nextLo, min(hi, nextLo + RoundElts),
                              copy.thread_rank(), copy.size());
           cuda::atomic_thread_fence(cuda::memory_order_release, cuda::thread_scope_system);
           copy.sync();

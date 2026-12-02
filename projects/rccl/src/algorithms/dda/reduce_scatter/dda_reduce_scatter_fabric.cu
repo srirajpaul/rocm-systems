@@ -24,7 +24,7 @@
 #include <cstddef>
 #include <cstdint>
 
-// Set to 1 to stage the four sibling shards for hierarchical DPX SIMPLE reduce-scatter.
+// Set to 1 to stage the sibling shards for hierarchical DPX SIMPLE reduce-scatter.
 RCCL_PARAM(DdaRsHierCopy, "DDA_RS_HIER_COPY", 0);
 
 // Total send bytes. Zero keeps the four stream-ordered copies at every size.
@@ -39,8 +39,8 @@ using nccl_dda_detail::DdaFabricBarrierState;
 
 static bool useHierReduceScatter(ncclComm* comm, ncclDataType_t datatype, ncclRedOp_t op) {
   return rcclParamDdaRsHierCopy() == 1 && datatype == ncclBfloat16 && op == ncclSum &&
-         comm->nRanks == 8 && comm->nNodes == 1 && comm->symkState.initialized &&
-         comm->symkState.kcomm.hierScaleInSize == 2 && ncclSymkHierGroups(comm) == 4;
+         comm->symkState.initialized &&
+         comm->symkState.kcomm.hierScaleInSize == 2 && ncclSymkHierGroups(comm) > 0;
 }
 
 template <bool StageInKernel>
@@ -51,14 +51,14 @@ static ncclResult_t launchHier(const void* send, void* recv, size_t count, ncclC
     auto src = static_cast<const char*>(send);
     auto dst = static_cast<char*>(comm->ddaScratch);
     size_t first = (1 - (comm->rank & 1)) * bytes;
-    for (int row = 0; row < 4; row++) {
+    for (int row = 0; row < comm->nRanks / 2; row++) {
       CUDACHECK(cudaMemcpyAsync(dst + row * bytes, src + first + 2 * row * bytes, bytes,
                                 cudaMemcpyDeviceToDevice, stream));
     }
   }
 
   size_t cells = divUp(bytes, size_t(NCCL_SYM_KERNEL_CELL_SIZE));
-  size_t cellsPerBlock = divUp(cells, size_t(ncclSymkRsHierLaunchBlocks(8, bytes)));
+  size_t cellsPerBlock = divUp(cells, size_t(ncclSymkRsHierLaunchBlocks(comm->nRanks, bytes)));
   int blocks = divUp(cells, cellsPerBlock);
   auto kcomm = comm->symkState.kcomm;
   kcomm.rsHierChunkSize = ncclSymkRsHierLaunchChunkSize(comm, bytes / blocks);
@@ -70,8 +70,8 @@ static ncclResult_t launchHier(const void* send, void* recv, size_t count, ncclC
       threads = 512;
     }
   }
-  TRACE(NCCL_COLL, "DDA hierarchical ReduceScatter blocks=%d threads=%d chunk=%u fused=%d",
-        blocks, threads, kcomm.rsHierChunkSize, StageInKernel);
+  TRACE(NCCL_COLL, "DDA hierarchical ReduceScatter ranks=%d blocks=%d threads=%d chunk=%u fused=%d",
+        comm->nRanks, blocks, threads, kcomm.rsHierChunkSize, StageInKernel);
   hipExtLaunchKernelGGL(kernel, dim3(blocks), dim3(threads), 0, stream,
                         nullptr, rcclTakeAddonStopEvent(comm), 0, kcomm, static_cast<const hip_bfloat16*>(send),
                         static_cast<hip_bfloat16*>(recv), static_cast<void**>(comm->ddaPeerPtrsDev), count, cellsPerBlock);
@@ -179,7 +179,7 @@ ncclResult_t ncclReduceScatterDdaFabric(const void* sendbuff, void* recvbuff, si
                                         ncclRedOp_t op, ncclComm* comm, cudaStream_t stream) {
   if (useHierReduceScatter(comm, datatype, op)) {
     int64_t limit = rcclParamDdaRsHierKernelCopyMaxBytes();
-    if (limit > 0 && recvcount <= size_t(limit) / (8 * sizeof(hip_bfloat16))) {
+    if (limit > 0 && recvcount <= size_t(limit) / (comm->nRanks * sizeof(hip_bfloat16))) {
       return launchHier<true>(sendbuff, recvbuff, recvcount, comm, stream);
     }
     return launchHier<false>(sendbuff, recvbuff, recvcount, comm, stream);
