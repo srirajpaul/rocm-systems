@@ -26,6 +26,9 @@
 // the rounds, 2 by the kernel's blocks for round 0 and by STAGE_WARPS extra warps per block during the rounds.
 RCCL_PARAM(DdaRsHierStage, "DDA_RS_HIER_STAGE", 2);
 RCCL_PARAM(DdaRsHierStageWarps, "DDA_RS_HIER_STAGE_WARPS", 16);
+// With staging overlapped, which rounds go into the reading package peers' scratch, so their rounds read them
+// locally, instead of ours: bit 0 round 0 (every warp copies it), bit 1 rounds 1 on (the staging warps). 0 none.
+RCCL_PARAM(DdaRsHierPush, "DDA_RS_HIER_PUSH", 0);
 
 namespace {
 
@@ -114,12 +117,14 @@ static ncclResult_t ncclReduceScatterDdaFabricHierTyped(const void* sendbuff, vo
                                                (dda::common::kDdaRsHierMaxThreads - dda::common::kDdaRsHierThreads) /
                                                  dda::common::kDdaRsHierWarpThreads));
   const int extraWarps = stage == dda::common::kDdaRsHierStageOverlap ? stageWarps : 0;
+  constexpr int kPushAll = dda::common::kDdaRsHierPushFirst | dda::common::kDdaRsHierPushRest;
+  const int push = stage == dda::common::kDdaRsHierStageOverlap ? int(rcclParamDdaRsHierPush() & kPushAll) : 0;
   const int nThreads = dda::common::kDdaRsHierThreads + extraWarps * dda::common::kDdaRsHierWarpThreads;
 
   INFO(NCCL_COLL,
        "DDA fabric ReduceScatter: launching hierarchical kernel: nRanks=%d recvcount=%zu scaleIn=%d groups=%d "
-       "grid=%d block=%d chunk=%u stage=%d",
-       nRanks, recvcount, l.scaleIn, l.nGroups, nBlocks, nThreads, chunkBytes, stage);
+       "grid=%d block=%d chunk=%u stage=%d push=%d",
+       nRanks, recvcount, l.scaleIn, l.nGroups, nBlocks, nThreads, chunkBytes, stage, push);
 
   const hipEvent_t stopEvent = rcclTakeAddonStopEvent(comm);
   constexpr int kNarrow = dda::common::kDdaRsHierThreads, kMid = dda::common::kDdaRsHierMidThreads,
@@ -136,7 +141,7 @@ static ncclResult_t ncclReduceScatterDdaFabricHierTyped(const void* sendbuff, vo
   hipExtLaunchKernelGGL(kernel, dim3(nBlocks), dim3(nThreads), 0, stream,
                         /*startEvent=*/nullptr, stopEvent, /*flags=*/0, inPeers, regions,
                         static_cast<const T*>(sendbuff), static_cast<T*>(recvbuff), recvcount, comm->rank, l.scaleIn,
-                        l.nGroups, chunkBytes, l.flagsOffset, l.slotsOffset, aligned, stage, barrierHost,
+                        l.nGroups, chunkBytes, l.flagsOffset, l.slotsOffset, aligned, stage, push, barrierHost,
                         dda::common::DdaKernelParams{comm->abortFlagDev});
   CUDACHECK(cudaGetLastError());
   return ncclSuccess;

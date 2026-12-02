@@ -3,12 +3,13 @@
  *
  * Hierarchical DDA reduce-scatter kernel for the fabric/VMM path on partitioned
  * cards (gfx1250 DPX). It is the symmetric ReduceScatter_HierLsaLDST kernel
- * (src/device/symmetric/reduce_scatter.cuh) on DDA buffers: peers read each
- * other's input from the DDA scratch the host stages it into, and the landing
- * slots and ready/credit flags live in a region at the top of that scratch.
+ * (src/device/symmetric/reduce_scatter.cuh) on DDA buffers: package peers read
+ * each other's input from DDA scratch, staged either into the owner's scratch
+ * or pushed into the reader's, and the landing slots and ready/credit flags
+ * live in a region at the top of that scratch.
  *
- * The host stages into scratch only the input that package peers read; a rank
- * reads its own copy straight from sendbuff.
+ * Only the input that package peers read is staged; a rank reads its own copy
+ * straight from sendbuff.
  * See LICENSE.txt for license information.
  ************************************************************************/
 
@@ -44,6 +45,13 @@ enum DdaRsHierStage : int {
                               // their counts publish every round, so the kernel skips the opening barrier
 };
 
+// With staging overlapped, which rounds go straight into the reading package peer's scratch instead of ours
+// (bits of the push mask).
+enum DdaRsHierPush : int {
+  kDdaRsHierPushFirst = 1, // round 0, which every warp copies
+  kDdaRsHierPushRest = 2,  // rounds 1 on, which the staging warps copy
+};
+
 // How the hierarchical ReduceScatter runs reduceBatch: plain loads through the global aperture, the
 // packages' slots written side by side, and each group of sources in flight together.
 struct DdaRsHierBatchMode : ReduceBatchMode {
@@ -60,10 +68,14 @@ struct DdaRsHierGeom {
   size_t nAllElts;
   // Our package's copies of the input, copy 0 our own: sendbuff for us, staged scratch for the others.
   // Held in registers when the package size is known, since stores through the slots would otherwise
-  // make every source pointer reload from the peer table.
+  // make every source pointer reload from the peer table. A round reads the others' copies either from
+  // their scratch (pulled) or from ours, where they pushed them (see ddaRsHierStageRange); useRound picks.
   T* copies[ScaleIn > 0 ? ScaleIn : 1];
+  T* pulled[ScaleIn > 0 ? ScaleIn : 1];
+  T* pushed[ScaleIn > 0 ? ScaleIn : 1];
   T* const* inPeers;
   T* selfIn;
+  bool pushedNow = false;
 
   __device__ DdaRsHierGeom(T* const* inPeers_, const T* selfIn_, int rank_, int scaleIn_, int nGroups_,
                            size_t nAllElts_)
@@ -73,7 +85,11 @@ struct DdaRsHierGeom {
     upRank = rank / scaleIn;
     if constexpr (ScaleIn > 0) {
 #pragma unroll
-      for (int i = 0; i < ScaleIn; i++) copies[i] = i == 0 ? selfIn : inPeers[copyRank(i)];
+      for (int i = 0; i < ScaleIn; i++) {
+        pulled[i] = i == 0 ? selfIn : inPeers[copyRank(i)];
+        pushed[i] = i == 0 ? selfIn : pushedCopy(i);
+        copies[i] = pulled[i];
+      }
     }
   }
 
@@ -83,9 +99,22 @@ struct DdaRsHierGeom {
     if (r >= scaleIn) r -= scaleIn;
     return upRank * scaleIn + r;
   }
+  // Copy i as pushed into our scratch: block w of it sits at block w - inRank + inRank(copyRank(i)), so it
+  // keeps sendbuff's stride. The base can point below our scratch; every block read through it does not.
+  __device__ __forceinline__ T* pushedCopy(int i) const {
+    return inPeers[rank] + ptrdiff_t(copyRank(i) - rank) * ptrdiff_t(nAllElts);
+  }
+  // Reads the others' copies of the next round from our scratch if they pushed it, else from theirs.
+  __device__ __forceinline__ void useRound(bool pushed_) {
+    if constexpr (ScaleIn > 0) {
+#pragma unroll
+      for (int i = 1; i < ScaleIn; i++) copies[i] = pushed_ ? pushed[i] : pulled[i];
+    }
+    pushedNow = pushed_;
+  }
   __device__ __forceinline__ T* copy(int i) const {
     if constexpr (ScaleIn > 0) return copies[i];
-    return i == 0 ? selfIn : inPeers[copyRank(i)];
+    return i == 0 ? selfIn : pushedNow ? pushedCopy(i) : inPeers[copyRank(i)];
   }
   // Rank of scaleUp s + 1 places up from ours: where our s-th send goes, and whose credits we wait on.
   __device__ __forceinline__ int peerUp(int s) const {
@@ -116,20 +145,25 @@ __device__ __forceinline__ uint64_t* ddaRsHierFlagRow(char* const* scratch, size
 }
 
 // Copies the range [lo, hi) of the blocks our package peers read (those of ranks whose place in their package
-// differs from ours) from sendbuff into our scratch, with threads tid of nThreads. Only this block's namesakes
-// read the range. Each thread keeps Unroll strided 16-byte lines of one block in flight: one at a time, the
-// copy is latency-bound.
+// differs from ours) from sendbuff, with threads tid of nThreads. Only this block's namesakes read the range.
+// Each thread keeps Unroll strided 16-byte lines of one block in flight: one at a time, the copy is
+// latency-bound. Block r goes to our scratch at block r, or with push straight into the scratch of the
+// package peer that reads it, at block r - inRank(r) + inRank: there its rounds read it locally, and each
+// package peer's pushes land in blocks of their own. When only some rounds are pushed, the peer stages the
+// others into those same blocks, but only at the rounds' own element ranges, which do not overlap.
 template <typename T>
-__device__ __forceinline__ void ddaRsHierStageRange(T* scratch, const T* sendbuff, size_t nElts, size_t lo, size_t hi,
-                                                    int rank, int scaleIn, int nRanks, bool aligned, int tid,
-                                                    int nThreads) {
+__device__ __forceinline__ void ddaRsHierStageRange(T* const* scratch, const T* sendbuff, size_t nElts, size_t lo,
+                                                    size_t hi, int rank, int scaleIn, int nRanks, bool push,
+                                                    bool aligned, int tid, int nThreads) {
   constexpr int EltsPerPack = 16 / sizeof(T);
   constexpr int Unroll = 4;
   const int inRank = rank % scaleIn;
+  const int pkg0 = rank - inRank;
 #pragma unroll 1
   for (int r = 0; r < nRanks; r++) {
-    if (r % scaleIn == inRank) continue;
-    T* dst = scratch + r * nElts;
+    const int rIn = r % scaleIn;
+    if (rIn == inRank) continue;
+    T* dst = push ? scratch[pkg0 + rIn] + size_t(r - rIn + inRank) * nElts : scratch[rank] + size_t(r) * nElts;
     const T* src = sendbuff + r * nElts;
     size_t done = lo;
     if (aligned) {
@@ -212,11 +246,12 @@ template <typename T, int ScaleIn, int MaxThreads>
 __global__ __launch_bounds__(MaxThreads) void ddaReduceScatterFabricHier(
   // Every rank's scratch: its staged input from 0, its flags at flagsOffset, its slots at slotsOffset. inPeers
   // and regions are the same read-only table, passed twice: each __restrict__ table keeps its loads from being
-  // redone after every store through a slot pointer, which one shared table does not manage.
+  // redone after every store through a slot pointer, which one shared table does not manage. push (overlapped
+  // staging only, DdaRsHierPush bits): which rounds are staged into the package peers' scratch, not ours.
   T* const* __restrict__ inPeers, char* const* __restrict__ regions, const T* selfIn, T* output, size_t nElts,
   int rank, int scaleIn, int nGroups,
-  uint32_t chunkBytes, size_t flagsOffset, size_t slotsOffset, bool aligned, int stage, FabricGpuBarrier barrier,
-  DdaKernelParams params) {
+  uint32_t chunkBytes, size_t flagsOffset, size_t slotsOffset, bool aligned, int stage, int push,
+  FabricGpuBarrier barrier, DdaKernelParams params) {
   using Acc = typename ncclSymkAccumType<FuncSum, T, /*nvls=*/false>::Type;
   FuncSum<Acc> red(0);
   size_t const RoundElts = chunkBytes / sizeof(T);
@@ -256,8 +291,8 @@ __global__ __launch_bounds__(MaxThreads) void ddaReduceScatterFabricHier(
   bool const overlap = stage == kDdaRsHierStageOverlap;
   size_t const firstHi = overlap ? min(lo + RoundElts, hi) : hi;
   if (stage != kDdaRsHierStageHost) {
-    ddaRsHierStageRange(inPeers[rank], selfIn, nElts, lo, firstHi, rank, g.scaleIn, g.scaleIn * nGroups, aligned,
-                        threadIdx.x, blockDim.x);
+    ddaRsHierStageRange(inPeers, selfIn, nElts, lo, firstHi, rank, g.scaleIn, g.scaleIn * nGroups,
+                        (push & kDdaRsHierPushFirst) != 0, aligned, threadIdx.x, blockDim.x);
   }
   ncclCoopNamedBarrierInit();
   // Every rank's staged input is in its scratch, and no peer still reads the slots this launch's first
@@ -268,13 +303,14 @@ __global__ __launch_bounds__(MaxThreads) void ddaReduceScatterFabricHier(
   uint64_t round = 0;
   if (stager) {
     // Stage each round past what every warp copied, telling each other rank of our package after each one;
-    // it reads them from us.
+    // it reads them from us, or from its own scratch where we pushed them. Pushed stores are published like
+    // the senders' slot stores: the role's sync, then a system-scope release ahead of the count.
 #pragma unroll 1
     for (; lo < hi; lo += RoundElts, round++) {
       size_t const from = max(lo, firstHi), to = min(lo + RoundElts, hi);
       if (from < to) {
-        ddaRsHierStageRange(inPeers[rank], selfIn, nElts, from, to, rank, g.scaleIn, g.scaleIn * nGroups, aligned,
-                            role.thread_rank(), role.size());
+        ddaRsHierStageRange(inPeers, selfIn, nElts, from, to, rank, g.scaleIn, g.scaleIn * nGroups,
+                            (push & kDdaRsHierPushRest) != 0, aligned, role.thread_rank(), role.size());
       }
       role.sync();
       if (role.thread_rank() == 0) {
@@ -294,6 +330,8 @@ __global__ __launch_bounds__(MaxThreads) void ddaReduceScatterFabricHier(
 #pragma unroll 1
   for (; lo < hi; lo += RoundElts, round++) {
     int n = int(min(RoundElts, hi - lo));
+    // Read each round from where it was staged.
+    g.useRound((push & (round == 0 ? kDdaRsHierPushFirst : kDdaRsHierPushRest)) != 0);
     if (sender) {
       // The slots for this launch's first two rounds are free (see the opening barrier). After that, a
       // round's slots last held the round two back, which each owner credits once it has read it.
@@ -335,7 +373,9 @@ __global__ __launch_bounds__(MaxThreads) void ddaReduceScatterFabricHier(
   }
   if (threadIdx.x == 0) flags[nPeers] = seq + round;
 
-  // No rank leaves, and no next launch restages scratch, while a package peer still reads it.
+  // No rank leaves, and no next launch restages scratch, while a package peer still reads it. That covers
+  // pushes too: a peer's next launch writes into our scratch only once all its blocks passed this barrier,
+  // each with our same-index block, which got here after its last read.
   barrier.syncOnSameBlockIdx<true /* hasPreviousMemAccess */, false /* hasSubsequentMemAccess */>();
 }
 
