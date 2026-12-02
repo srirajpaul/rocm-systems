@@ -11,7 +11,7 @@
 #include "checks.h"
 #include "param.h"
 #include "sym_kernels.h"
-#include "symmetric/reduce_scatter.h"
+#include "algorithms/dda/reduce_scatter/reduce_scatter_dda_fabric_hier.h"
 #include "comm.h"
 #include "debug.h"
 #include "algorithms/dda/dda_init_detail.h"
@@ -31,28 +31,6 @@ namespace {
 
 using nccl_dda_detail::DdaFabricBarrierState;
 
-using HierElt = hip_bfloat16;
-
-__global__ __launch_bounds__(ncclSymkMaxThreads)
-void ddaReduceScatterHier(ncclSymkDevComm kcomm, HierElt const* send, HierElt* recv, void* const* peers,
-                          size_t count, size_t cellsPerBlock) {
-  int rank = kcomm.devComm.rank;
-  // Scale-up destinations have our parity. Our sibling stages the matching four shards.
-  auto sibling = static_cast<HierElt*>(peers[rank ^ 1]);
-  size_t blockElts = cellsPerBlock * (NCCL_SYM_KERNEL_CELL_SIZE / sizeof(HierElt));
-  size_t lo = blockIdx.x * blockElts;
-  size_t hi = min(lo + blockElts, count);
-  bool aligned = ((uintptr_t(send) | uintptr_t(recv) | (count * sizeof(HierElt))) & 15) == 0;
-  using Acc = ncclSymkAccumType<FuncSum, HierElt, false>::Type;
-  rsHierRun<false, HierElt>(kcomm, FuncSum<Acc>(0), [&] __device__(auto run) {
-    auto shard = [&] __device__(int copy, int dest) -> HierElt* {
-      if (copy == 0) return const_cast<HierElt*>(send) + dest * count;
-      return sibling + (dest / 2) * count;
-    };
-    run(shard, recv, lo, hi, aligned);
-  }, nullptr);
-}
-
 static bool useHierReduceScatter(ncclComm* comm, ncclDataType_t datatype, ncclRedOp_t op) {
   return rcclParamDdaRsHierCopy() == 1 && datatype == ncclBfloat16 && op == ncclSum &&
          comm->nRanks == 8 && comm->nNodes == 1 && comm->symkState.initialized &&
@@ -61,7 +39,7 @@ static bool useHierReduceScatter(ncclComm* comm, ncclDataType_t datatype, ncclRe
 
 static ncclResult_t launchHier(const void* send, void* recv, size_t count, ncclComm* comm,
                                cudaStream_t stream) {
-  size_t bytes = count * sizeof(HierElt);
+  size_t bytes = count * sizeof(hip_bfloat16);
   auto src = static_cast<const char*>(send);
   auto dst = static_cast<char*>(comm->ddaScratch);
   size_t first = (1 - (comm->rank & 1)) * bytes;
@@ -76,9 +54,9 @@ static ncclResult_t launchHier(const void* send, void* recv, size_t count, ncclC
   auto kcomm = comm->symkState.kcomm;
   kcomm.rsHierChunkSize = ncclSymkRsHierLaunchChunkSize(comm, bytes / blocks);
   TRACE(NCCL_COLL, "DDA hierarchical ReduceScatter blocks=%d chunk=%u", blocks, kcomm.rsHierChunkSize);
-  hipExtLaunchKernelGGL(ddaReduceScatterHier, dim3(blocks), dim3(ncclSymkMaxThreads), 0, stream,
-                        nullptr, rcclTakeAddonStopEvent(comm), 0, kcomm, static_cast<const HierElt*>(send),
-                        static_cast<HierElt*>(recv), static_cast<void**>(comm->ddaPeerPtrsDev), count, cellsPerBlock);
+  hipExtLaunchKernelGGL(dda::hier_rs::ddaReduceScatterHier, dim3(blocks), dim3(ncclSymkMaxThreads), 0, stream,
+                        nullptr, rcclTakeAddonStopEvent(comm), 0, kcomm, static_cast<const hip_bfloat16*>(send),
+                        static_cast<hip_bfloat16*>(recv), static_cast<void**>(comm->ddaPeerPtrsDev), count, cellsPerBlock);
   CUDACHECK(cudaGetLastError());
   return ncclSuccess;
 }
