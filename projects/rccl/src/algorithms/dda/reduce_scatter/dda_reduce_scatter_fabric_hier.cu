@@ -25,7 +25,7 @@
 // Where the input is staged into scratch: 0 by plain copies before the kernel, 1 by the kernel's blocks before
 // the rounds, 2 by the kernel's blocks for round 0 and by STAGE_WARPS extra warps per block during the rounds.
 RCCL_PARAM(DdaRsHierStage, "DDA_RS_HIER_STAGE", 2);
-RCCL_PARAM(DdaRsHierStageWarps, "DDA_RS_HIER_STAGE_WARPS", 8);
+RCCL_PARAM(DdaRsHierStageWarps, "DDA_RS_HIER_STAGE_WARPS", 16);
 
 namespace {
 
