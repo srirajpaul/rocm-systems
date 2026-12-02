@@ -439,13 +439,11 @@ struct rsHierBatchMode : ReduceBatchMode {
 
 // A sender's part of a round: for each other package, sums our package's copies of the block its
 // counterpart of us owns and stores that into our slot there.
-template <typename T, typename Red>
+template <typename T, typename Red, typename Input>
 static __device__ void rsHierSend(ncclDevComm const& comm, ncclTeam scaleIn, ncclTeam scaleUp, Red red,
-                                  ncclCoopWarpSpan role, ncclSymPtr<T> input, size_t nAllElts,
+                                  ncclCoopWarpSpan role, Input input, size_t lo,
                                   ncclDevResourceHandle slotsBuf, uint64_t round, int nElts, size_t chunkBytes,
                                   bool aligned) {
-  // A pointer getter so the window is read before the loops: ncclSymPtr re-reads it after every store.
-  ncclLsaPointerGetter<T> inputLsa(input);
   reduceBatch</*PostOp=*/false, rsHierBatchMode>(
     role, /*inPlace=*/false, /*nBatch=*/scaleUp.nRanks - 1, nElts, GMemApertureTag(), /*dstAlignMin=*/16,
     /*getDst=*/
@@ -455,26 +453,24 @@ static __device__ void rsHierSend(ncclDevComm const& comm, ncclTeam scaleIn, ncc
     red, /*nSrcs=*/scaleIn.nRanks,
     /*getSrc=*/
     [&] __device__(int s, int i) -> T* {
-      return inputLsa(rsHierCopyLsa(comm, scaleIn, i)) +
-             ncclTeamRankToWorld(comm, scaleUp, rsHierPeerUp(scaleUp, s)) * nAllElts;
+      return input(i, ncclTeamRankToWorld(comm, scaleUp, rsHierPeerUp(scaleUp, s))) + lo;
     },
     /*srcPtrCommonMask=*/aligned ? 15u : 0u, /*getSrcPtrMasked=*/[&] __device__(int) -> unsigned { return 0u; });
 }
 
 // A finisher's part of a round: sums our package's copies of our own block with the sums the other
 // packages stored into our slots, and writes that to output with the post-op applied.
-template <typename T, typename Red>
+template <typename T, typename Red, typename Input>
 static __device__ void rsHierFinish(ncclDevComm const& comm, ncclTeam scaleIn, ncclTeam scaleUp, Red red,
-                                    ncclCoopWarpSpan role, ncclSymPtr<T> input, size_t nAllElts, char const* slots,
+                                    ncclCoopWarpSpan role, Input input, size_t lo, char const* slots,
                                     T* output, int nElts, size_t chunkBytes, bool aligned) {
-  ncclLsaPointerGetter<T> blockLsa(input + comm.rank * nAllElts);
   size_t const slotElts = chunkBytes / sizeof(T);
   reduceBatch</*PostOp=*/true, rsHierBatchMode>(
     role, /*inPlace=*/false, /*nBatch=*/1, nElts, GMemApertureTag(), /*dstAlignMin=*/16,
     /*getDst=*/[&] __device__(int) -> T* { return output; }, red, /*nSrcs=*/scaleIn.nRanks + scaleUp.nRanks - 1,
     /*getSrc=*/
     [&] __device__(int, int i) -> T* {
-      return i < scaleIn.nRanks ? blockLsa(rsHierCopyLsa(comm, scaleIn, i)) :
+      return i < scaleIn.nRanks ? input(i, comm.rank) + lo :
                                   (T*)slots + size_t(i - scaleIn.nRanks) * slotElts;
     },
     /*srcPtrCommonMask=*/aligned ? 15u : 0u, /*getSrcPtrMasked=*/[&] __device__(int) -> unsigned { return 0u; });
@@ -503,22 +499,19 @@ static __device__ void rsHierWaitFlags(ncclDevComm const& comm, uint64_t* flags,
 
 // Two-level ReduceScatter: LD within a package, ST one partial sum per other package, so a block crosses packages once.
 // Sender and finisher warps run concurrently, handing off through double-buffered slots with ready and credit flags.
-template <bool EnableProfiler, template <typename> typename Red, typename T>
-__device__ __forceinline__ void ncclSymkRun_ReduceScatter_HierLsaLDST(ncclSymkDevWorkArgs const* args) {
-  // The host picks the chunk size per launch, at most the size the slots were sized for.
-  size_t const chunkBytes = args->kcomm.rsHierChunkSize;
+template <bool EnableProfiler, typename T, typename Red, typename Work>
+static __device__ __forceinline__ void rsHierRun(ncclSymkDevComm const& kcomm, Red red, Work eachWork,
+                                                 ncclSymkDevWorkArgs const* args) {
+  auto const& comm = kcomm.devComm;
+  size_t const chunkBytes = kcomm.rsHierChunkSize;
   size_t const RoundElts = chunkBytes / sizeof(T);
-  ncclSymkArgsHandler handler{args};
-  ncclDevComm const& comm = handler.comm;
   ncclLsaBarrierSession<ncclCoopCta> bar{ncclCoopCta(), comm, ncclTeamTagLsa(), blockIdx.x};
-  Red<typename ncclSymkAccumType<Red, T, /*nvls=*/false>::Type> red(handler.devWork->redOpArg);
-
   ncclTeam lsa = ncclTeamLsa(comm);
-  ncclTeam scaleIn = ncclTeamInnerFactor(lsa, args->kcomm.hierScaleInSize);
-  ncclTeam scaleUp = ncclTeamOuterFactor(lsa, args->kcomm.hierScaleInSize);
+  ncclTeam scaleIn = ncclTeamInnerFactor(lsa, kcomm.hierScaleInSize);
+  ncclTeam scaleUp = ncclTeamOuterFactor(lsa, kcomm.hierScaleInSize);
   int nPeers = scaleUp.nRanks - 1;
-  ncclDevResourceHandle slotsBuf = args->kcomm.rsHierSlots;
-  ncclDevResourceHandle flagsBuf = args->kcomm.rsHierFlags;
+  ncclDevResourceHandle slotsBuf = kcomm.rsHierSlots;
+  ncclDevResourceHandle flagsBuf = kcomm.rsHierFlags;
   uint64_t* flags = (uint64_t*)ncclGetResourceBufferLocalPointer(comm, flagsBuf) +
                     blockIdx.x * ncclSymkRsHierFlagsPerBlock(scaleUp.nRanks);
   uint64_t* ready = flags;
@@ -541,19 +534,8 @@ __device__ __forceinline__ void ncclSymkRun_ReduceScatter_HierLsaLDST(ncclSymkDe
   bar.sync(ncclCoopCta(), cuda::memory_order_acquire);
   if NCCL_IF_CONSTEXPR (EnableProfiler) ncclSymkProfilerPhase(args, NCCL_KERNEL_PHASE_AFTER_OPEN);
 
-  uint16_t workLo, workHi;
-  size_t indexLo, indexHi;
-  handler.getWorkRange<T>(blockIdx.x, workLo, indexLo, workHi, indexHi);
   uint64_t round = 0;
-  NVCC_PRAGMA_UNROLL_DISABLED
-  for (int w = workLo; w <= workHi; w++) {
-    ncclSymkDevWork const& dw = handler.devWork[w];
-    ncclSymPtr<T> input(dw.inputWin, dw.inputOff);
-    T* output = ncclSymPtr<T>(dw.outputWin, dw.outputOff).localPtr();
-    size_t lo = w > workLo ? 0 : indexLo;
-    size_t hi = w < workHi ? dw.nElts : indexHi;
-    // 16-byte packs need every rank's block of the input aligned, not just ours.
-    bool aligned = (dw.inputOff | dw.outputOff | dw.nElts * sizeof(T)) % ncclSymkBytePerPack == 0;
+  eachWork([&] __device__(auto input, T* output, size_t lo, size_t hi, bool aligned) {
     NVCC_PRAGMA_UNROLL_DISABLED
     for (; lo < hi; lo += RoundElts, round++) {
       int n = int(min(RoundElts, hi - lo));
@@ -564,7 +546,7 @@ __device__ __forceinline__ void ncclSymkRun_ReduceScatter_HierLsaLDST(ncclSymkDe
           if (role.thread_rank() == 0) rsHierWaitFlags(comm, credit, nPeers, seq + round - 1);
           role.sync();
         }
-        rsHierSend<T>(comm, scaleIn, scaleUp, red, role, input + lo, dw.nElts, slotsBuf, round, n, chunkBytes, aligned);
+        rsHierSend<T>(comm, scaleIn, scaleUp, red, role, input, lo, slotsBuf, round, n, chunkBytes, aligned);
         role.sync();
         if (role.thread_rank() == 0) {
           cuda::atomic_thread_fence(cuda::memory_order_release, cuda::thread_scope_system);
@@ -578,7 +560,7 @@ __device__ __forceinline__ void ncclSymkRun_ReduceScatter_HierLsaLDST(ncclSymkDe
         char const* slots = rsHierSlots(comm, scaleUp, slotsBuf, scaleUp.rank, round, chunkBytes);
         if (role.thread_rank() == 0) rsHierWaitFlags(comm, ready, nPeers, seq + round + 1);
         role.sync();
-        rsHierFinish<T>(comm, scaleIn, scaleUp, red, role, input + lo, dw.nElts, slots, output + lo, n, chunkBytes,
+        rsHierFinish<T>(comm, scaleIn, scaleUp, red, role, input, lo, slots, output + lo, n, chunkBytes,
                         aligned);
         role.sync();
         if (role.thread_rank() == 0) {
@@ -592,11 +574,35 @@ __device__ __forceinline__ void ncclSymkRun_ReduceScatter_HierLsaLDST(ncclSymkDe
         }
       }
     }
-  }
+  });
   if (threadIdx.x == 0) flags[nPeers] = seq + round;
 
   if NCCL_IF_CONSTEXPR (EnableProfiler) ncclSymkProfilerPhase(args, NCCL_KERNEL_PHASE_BEFORE_CLOSE);
   bar.sync(ncclCoopCta(), cuda::memory_order_release);
+}
+
+template <bool EnableProfiler, template <typename> typename Red, typename T>
+__device__ __forceinline__ void ncclSymkRun_ReduceScatter_HierLsaLDST(ncclSymkDevWorkArgs const* args) {
+  ncclSymkArgsHandler handler{args};
+  auto const& comm = handler.comm;
+  ncclTeam scaleIn = ncclTeamInnerFactor(ncclTeamLsa(comm), args->kcomm.hierScaleInSize);
+  Red<typename ncclSymkAccumType<Red, T, false>::Type> red(handler.devWork->redOpArg);
+  rsHierRun<EnableProfiler, T>(args->kcomm, red, [&] __device__(auto run) {
+    uint16_t workLo, workHi;
+    size_t indexLo, indexHi;
+    handler.getWorkRange<T>(blockIdx.x, workLo, indexLo, workHi, indexHi);
+    NVCC_PRAGMA_UNROLL_DISABLED
+    for (int w = workLo; w <= workHi; w++) {
+      auto const& dw = handler.devWork[w];
+      ncclLsaPointerGetter<T> input(ncclSymPtr<T>(dw.inputWin, dw.inputOff));
+      auto shard = [&] __device__(int copy, int dest) {
+        return input(rsHierCopyLsa(comm, scaleIn, copy)) + dest * dw.nElts;
+      };
+      bool aligned = (dw.inputOff | dw.outputOff | dw.nElts * sizeof(T)) % ncclSymkBytePerPack == 0;
+      run(shard, ncclSymPtr<T>(dw.outputWin, dw.outputOff).localPtr(),
+          w > workLo ? 0 : indexLo, w < workHi ? dw.nElts : indexHi, aligned);
+    }
+  }, args);
 }
 
 template <typename Red, typename T>
