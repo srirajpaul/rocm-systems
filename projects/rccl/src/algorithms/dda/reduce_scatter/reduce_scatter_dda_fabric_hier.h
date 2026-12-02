@@ -102,8 +102,41 @@ static __device__ void rsHierWaitFlags(ncclDevComm const& comm, uint64_t* flags,
   cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_system);
 }
 
+// Block b on each tile consumes the same [lo, hi) range in each packed shard.
+static __device__ void stageSiblingShards(hip_bfloat16 const* __restrict__ send, hip_bfloat16* __restrict__ scratch,
+                                         int rank, size_t count, size_t lo, size_t hi) {
+  constexpr size_t packElts = sizeof(uint4) / sizeof(hip_bfloat16);
+  size_t scalarLo = lo;
+  auto src = send + (1 - (rank & 1)) * count;
+  if (((uintptr_t(src + lo) | uintptr_t(scratch + lo) | (count * sizeof(*send))) & 15) == 0) {
+    scalarLo = hi - (hi - lo) % packElts;
+    for (size_t i = lo + threadIdx.x * packElts; i < scalarLo; i += blockDim.x * packElts) {
+      // Issue one load per shard before consuming any of the four packs.
+      using Pack = unsigned int __attribute__((ext_vector_type(4)));
+      Pack values[4];
+#pragma unroll
+      for (int row = 0; row < 4; row++) {
+        values[row] = *reinterpret_cast<Pack const*>(src + 2 * row * count + i);
+      }
+#if defined(__gfx1250__) || defined(__gfx1250_strict__)
+      // Keep the scheduler from sinking a shard load past the previous shard's store.
+      asm volatile("" : "+v"(values[0]), "+v"(values[1]), "+v"(values[2]), "+v"(values[3]));
+#endif
+#pragma unroll
+      for (int row = 0; row < 4; row++) {
+        *reinterpret_cast<Pack*>(scratch + row * count + i) = values[row];
+      }
+    }
+  }
+  for (size_t i = scalarLo + threadIdx.x; i < hi; i += blockDim.x) {
+#pragma unroll
+    for (int row = 0; row < 4; row++) scratch[row * count + i] = src[2 * row * count + i];
+  }
+}
+
 // Two-level ReduceScatter: LD within a package, ST one partial sum per other package, so a block crosses packages once.
 // Sender and finisher warps run concurrently, handing off through double-buffered slots with ready and credit flags.
+template <bool StageInKernel>
 __global__ __launch_bounds__(ncclSymkMaxThreads)
 void ddaReduceScatterHier(ncclSymkDevComm kcomm, hip_bfloat16 const* send, hip_bfloat16* recv, void* const* peers,
                           size_t count, size_t cellsPerBlock) {
@@ -149,7 +182,13 @@ void ddaReduceScatterHier(ncclSymkDevComm kcomm, hip_bfloat16 const* send, hip_b
   ncclCoopWarpSpan role(sender ? 0 : nSendWarps, sender ? nSendWarps : nWarps - nSendWarps, sender ? 0 : 1);
 
   ncclCoopNamedBarrierInit();
-  bar.sync(ncclCoopCta(), cuda::memory_order_acquire);
+  if constexpr (StageInKernel) {
+    stageSiblingShards(send, static_cast<hip_bfloat16*>(peers[rank]), rank, count, lo, hi);
+    // Publish this block's four slices before the matching sibling block pulls them.
+    bar.sync(ncclCoopCta(), cuda::memory_order_acq_rel);
+  } else {
+    bar.sync(ncclCoopCta(), cuda::memory_order_acquire);
+  }
 
   uint64_t round = 0;
   NVCC_PRAGMA_UNROLL_DISABLED
