@@ -30,8 +30,8 @@ RCCL_PARAM(DdaRsHierCopy, "DDA_RS_HIER_COPY", 0);
 // Total send bytes. Zero keeps the four stream-ordered copies at every size.
 RCCL_PARAM(DdaRsHierKernelCopyMaxBytes, "DDA_RS_HIER_KERNEL_COPY_MAX_BYTES", 16LL << 20);
 
-// Eight extra warps dedicate the upper half of a 512-thread block to staging.
-RCCL_PARAM(DdaRsHierStageWarps, "DDA_RS_HIER_STAGE_WARPS", 0);
+// -1 selects the tuned split. Zero stages with the full CTA; 8, 12 and 16 add dedicated copy warps.
+RCCL_PARAM(DdaRsHierStageWarps, "DDA_RS_HIER_STAGE_WARPS", -1);
 
 namespace {
 
@@ -65,9 +65,20 @@ static ncclResult_t launchHier(const void* send, void* recv, size_t count, ncclC
   auto kernel = dda::hier_rs::ddaReduceScatterHier<StageInKernel>;
   int threads = ncclSymkMaxThreads;
   if constexpr (StageInKernel) {
-    if (rcclParamDdaRsHierStageWarps() == 8) {
-      kernel = dda::hier_rs::ddaReduceScatterHier<true, 8>;
-      threads = 512;
+    size_t totalBytes = bytes * comm->nRanks;
+    bool tunedSize = comm->nRanks == 16 && totalBytes >= (64ull << 20);
+    auto stageWarps = rcclParamDdaRsHierStageWarps();
+    if (stageWarps == -1) stageWarps = tunedSize ? 8 : 0;
+    switch (stageWarps) {
+    case 8:  kernel = dda::hier_rs::ddaReduceScatterHier<true, 8>;  break;
+    case 12: kernel = dda::hier_rs::ddaReduceScatterHier<true, 12>; break;
+    case 16: kernel = dda::hier_rs::ddaReduceScatterHier<true, 16>; break;
+    default: stageWarps = 0; break;
+    }
+    threads += stageWarps * 32;
+    if (tunedSize && stageWarps != 0) {
+      uint32_t chunk = totalBytes < (512ull << 20) ? 32u << 10 : 64u << 10;
+      kcomm.rsHierChunkSize = std::min(chunk, comm->symkState.kcomm.rsHierChunkSize);
     }
   }
   TRACE(NCCL_COLL, "DDA hierarchical ReduceScatter ranks=%d blocks=%d threads=%d chunk=%u fused=%d",

@@ -143,7 +143,7 @@ static __device__ void stageSiblingShards(hip_bfloat16 const* __restrict__ send,
 // Two-level ReduceScatter: LD within a package, ST one partial sum per other package, so a block crosses packages once.
 // Sender and finisher warps run concurrently, handing off through double-buffered slots with ready and credit flags.
 template <bool StageInKernel, int ExtraStageWarps = 0>
-__global__ __launch_bounds__(ExtraStageWarps == 8 ? 512 : ncclSymkMaxThreads)
+__global__ __launch_bounds__(ncclSymkMaxThreads + ExtraStageWarps * 32)
 void ddaReduceScatterHier(ncclSymkDevComm kcomm, hip_bfloat16 const* send, hip_bfloat16* recv, void* const* peers,
                           size_t count, size_t cellsPerBlock) {
   int rank = kcomm.devComm.rank;
@@ -184,14 +184,15 @@ void ddaReduceScatterHier(ncclSymkDevComm kcomm, hip_bfloat16 const* send, hip_b
   int nWarps = blockDim.x / WARP_SIZE;
   int sendReads = scaleIn.nRanks * nPeers;
   int allReads = sendReads + scaleIn.nRanks + nPeers;
-  int nSendWarps = ExtraStageWarps == 8 ? 4 : min(max((2 * nWarps * sendReads + allReads) / (2 * allReads), 1), nWarps - 1);
+  int nSendWarps = ExtraStageWarps != 0 ? 4 : min(max((2 * nWarps * sendReads + allReads) / (2 * allReads), 1), nWarps - 1);
   int warp = threadIdx.x / WARP_SIZE;
-  static_assert(ExtraStageWarps == 0 || (StageInKernel && ExtraStageWarps == 8));
+  static_assert(ExtraStageWarps == 0 ||
+                (StageInKernel && (ExtraStageWarps == 8 || ExtraStageWarps == 12 || ExtraStageWarps == 16)));
   auto localScratch = static_cast<hip_bfloat16*>(peers[rank]);
 
   ncclCoopNamedBarrierInit();
   if constexpr (StageInKernel) {
-    size_t primeHi = ExtraStageWarps == 8 ? min(hi, lo + RoundElts) : hi;
+    size_t primeHi = ExtraStageWarps != 0 ? min(hi, lo + RoundElts) : hi;
     stageSiblingShards(send, localScratch, rank, shardCount, count, lo, primeHi, threadIdx.x, blockDim.x);
     // Publish this block's slices before the matching sibling block pulls them.
     bar.sync(ncclCoopCta(), cuda::memory_order_acq_rel);
@@ -203,12 +204,12 @@ void ddaReduceScatterHier(ncclSymkDevComm kcomm, hip_bfloat16 const* send, hip_b
   NVCC_PRAGMA_UNROLL_DISABLED
   for (; lo < hi; lo += RoundElts, round++) {
     int n = int(min(RoundElts, hi - lo));
-    if constexpr (ExtraStageWarps == 8) {
-      // Warps 8-15 stage the next chunk while the lower eight warps reduce this one.
+    if constexpr (ExtraStageWarps != 0) {
+      // Dedicated copy warps stage the next chunk while the lower eight warps reduce this one.
       if (warp >= 8) {
         size_t nextLo = lo + RoundElts;
         if (nextLo < hi) {
-          ncclCoopWarpSpan copy(8, 8, 2);
+          ncclCoopWarpSpan copy(8, ExtraStageWarps, 2);
           stageSiblingShards(send, localScratch, rank, shardCount, count, nextLo, min(hi, nextLo + RoundElts),
                              copy.thread_rank(), copy.size());
           cuda::atomic_thread_fence(cuda::memory_order_release, cuda::thread_scope_system);
@@ -227,7 +228,7 @@ void ddaReduceScatterHier(ncclSymkDevComm kcomm, hip_bfloat16 const* send, hip_b
     bool sender = warp < nSendWarps;
     ncclCoopWarpSpan role(sender ? 0 : nSendWarps, sender ? nSendWarps : nWarps - ExtraStageWarps - nSendWarps,
                           sender ? 0 : 1);
-    if constexpr (ExtraStageWarps == 8) {
+    if constexpr (ExtraStageWarps != 0) {
       if (round != 0) {
         if (role.thread_rank() == 0) rsHierWaitFlags(comm, credit + nPeers, 1, seq + round + 1);
         role.sync();
