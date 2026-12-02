@@ -95,6 +95,44 @@ __device__ __forceinline__ uint64_t* ddaRsHierFlagRow(char* const* scratch, size
   return (uint64_t*)(scratch[peerWorld] + flagsOffset) + blockIdx.x * ncclSymkRsHierFlagsPerBlock(nGroups);
 }
 
+// Copies this block's range [lo, hi) of the blocks our package peers read (those of ranks whose place in their
+// package differs from ours) from sendbuff into our scratch. The opening barrier pairs this block with its
+// namesakes, which read exactly this range, so nothing else orders the copy. Each thread keeps Unroll
+// strided 16-byte lines of one block in flight: one at a time, the copy is latency-bound.
+template <typename T>
+__device__ __forceinline__ void ddaRsHierStageRange(T* scratch, const T* sendbuff, size_t nElts, size_t lo, size_t hi,
+                                                    int rank, int scaleIn, int nRanks, bool aligned) {
+  constexpr int EltsPerPack = 16 / sizeof(T);
+  constexpr int Unroll = 4;
+  const int inRank = rank % scaleIn;
+#pragma unroll 1
+  for (int r = 0; r < nRanks; r++) {
+    if (r % scaleIn == inRank) continue;
+    T* dst = scratch + r * nElts;
+    const T* src = sendbuff + r * nElts;
+    size_t done = lo;
+    if (aligned) {
+      const size_t nPacks = (hi - lo) / EltsPerPack;
+      const uint4* s = (const uint4*)(src + lo);
+      uint4* d = (uint4*)(dst + lo);
+      size_t i = threadIdx.x;
+#pragma unroll 1
+      for (; i + (Unroll - 1) * blockDim.x < nPacks; i += Unroll * blockDim.x) {
+        uint4 v[Unroll];
+#pragma unroll
+        for (int u = 0; u < Unroll; u++) v[u] = s[i + u * blockDim.x];
+#pragma unroll
+        for (int u = 0; u < Unroll; u++) d[i + u * blockDim.x] = v[u];
+      }
+#pragma unroll 1
+      for (; i < nPacks; i += blockDim.x) d[i] = s[i];
+      done = lo + nPacks * EltsPerPack;
+    }
+#pragma unroll 1
+    for (size_t e = done + threadIdx.x; e < hi; e += blockDim.x) dst[e] = src[e];
+  }
+}
+
 // Spins until each of the n flags starting at flags reaches target, then orders the caller's later
 // accesses after what their raisers did before raising them.
 __device__ __forceinline__ void ddaRsHierWaitFlags(DdaKernelParams params, uint64_t* flags, int n, uint64_t target) {
@@ -156,7 +194,7 @@ __global__ __launch_bounds__(kDdaRsHierThreads) void ddaReduceScatterFabricHier(
   // redone after every store through a slot pointer, which one shared table does not manage.
   T* const* __restrict__ inPeers, char* const* __restrict__ regions, const T* selfIn, T* output, size_t nElts,
   int rank, int scaleIn, int nGroups,
-  uint32_t chunkBytes, size_t flagsOffset, size_t slotsOffset, bool aligned, FabricGpuBarrier barrier,
+  uint32_t chunkBytes, size_t flagsOffset, size_t slotsOffset, bool aligned, bool stage, FabricGpuBarrier barrier,
   DdaKernelParams params) {
   using Acc = typename ncclSymkAccumType<FuncSum, T, /*nvls=*/false>::Type;
   FuncSum<Acc> red(0);
@@ -181,16 +219,18 @@ __global__ __launch_bounds__(kDdaRsHierThreads) void ddaReduceScatterFabricHier(
   bool sender = warp < nSendWarps;
   ncclCoopWarpSpan role(sender ? 0 : nSendWarps, sender ? nSendWarps : nWarps - nSendWarps, sender ? 0 : 1);
 
-  ncclCoopNamedBarrierInit();
-  // Every rank's staged input is in its scratch, and no peer still reads the slots this launch's first
-  // two rounds use.
-  barrier.syncOnSameBlockIdx<true /* hasPreviousMemAccess */, true /* hasSubsequentMemAccess */>();
-
   // Same split as the symmetric scheduler's: whole 1 KiB cells, the same count to each block.
   size_t const cellElts = 1024 / sizeof(T);
   size_t const cellsPerBlock = (((nElts + cellElts - 1) / cellElts) + gridDim.x - 1) / gridDim.x;
   size_t lo = min(blockIdx.x * cellsPerBlock * cellElts, nElts);
   size_t const hi = min(lo + cellsPerBlock * cellElts, nElts);
+
+  if (stage) ddaRsHierStageRange(inPeers[rank], selfIn, nElts, lo, hi, rank, g.scaleIn, g.scaleIn * nGroups, aligned);
+  ncclCoopNamedBarrierInit();
+  // Every rank's staged input is in its scratch, and no peer still reads the slots this launch's first
+  // two rounds use.
+  barrier.syncOnSameBlockIdx<true /* hasPreviousMemAccess */, true /* hasSubsequentMemAccess */>();
+
   uint64_t round = 0;
 #pragma unroll 1
   for (; lo < hi; lo += RoundElts, round++) {

@@ -22,6 +22,9 @@
 #include <cstddef>
 #include <cstdint>
 
+// Where the input is staged into scratch: 0 by plain copies before the kernel, 1 by the kernel's blocks.
+RCCL_PARAM(DdaRsHierStage, "DDA_RS_HIER_STAGE", 1);
+
 namespace {
 
 using nccl_dda_detail::DdaFabricBarrierState;
@@ -102,12 +105,14 @@ static ncclResult_t ncclReduceScatterDdaFabricHierTyped(const void* sendbuff, vo
   auto* barrierState = static_cast<DdaFabricBarrierState*>(comm->ddaFabricBarrierState);
   dda::common::FabricGpuBarrier barrierHost = barrierState->barrierHost;
 
-  NCCLCHECK(ddaRsHierStage(comm, l, sendbuff, recvBytes, stream));
+  const bool stageInKernel = rcclParamDdaRsHierStage() == 1;
+  if (!stageInKernel) NCCLCHECK(ddaRsHierStage(comm, l, sendbuff, recvBytes, stream));
 
   INFO(NCCL_COLL,
        "DDA fabric ReduceScatter: launching hierarchical kernel: nRanks=%d recvcount=%zu scaleIn=%d groups=%d "
-       "grid=%d block=%d chunk=%u",
-       nRanks, recvcount, l.scaleIn, l.nGroups, nBlocks, dda::common::kDdaRsHierThreads, chunkBytes);
+       "grid=%d block=%d chunk=%u stage=%s",
+       nRanks, recvcount, l.scaleIn, l.nGroups, nBlocks, dda::common::kDdaRsHierThreads, chunkBytes,
+       stageInKernel ? "kernel" : "copies");
 
   const hipEvent_t stopEvent = rcclTakeAddonStopEvent(comm);
   auto kernel = l.scaleIn == 2 ? dda::common::ddaReduceScatterFabricHier<T, 2> :
@@ -118,7 +123,7 @@ static ncclResult_t ncclReduceScatterDdaFabricHierTyped(const void* sendbuff, vo
   hipExtLaunchKernelGGL(kernel, dim3(nBlocks), dim3(dda::common::kDdaRsHierThreads), 0, stream,
                         /*startEvent=*/nullptr, stopEvent, /*flags=*/0, inPeers, regions,
                         static_cast<const T*>(sendbuff), static_cast<T*>(recvbuff), recvcount, comm->rank, l.scaleIn,
-                        l.nGroups, chunkBytes, l.flagsOffset, l.slotsOffset, aligned, barrierHost,
+                        l.nGroups, chunkBytes, l.flagsOffset, l.slotsOffset, aligned, stageInKernel, barrierHost,
                         dda::common::DdaKernelParams{comm->abortFlagDev});
   CUDACHECK(cudaGetLastError());
   return ncclSuccess;
