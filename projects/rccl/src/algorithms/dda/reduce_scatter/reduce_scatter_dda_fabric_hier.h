@@ -142,13 +142,14 @@ static __device__ void stageSiblingShards(hip_bfloat16 const* __restrict__ send,
 
 // Two-level ReduceScatter: LD within a package, ST one partial sum per other package, so a block crosses packages once.
 // Sender and finisher warps run concurrently, handing off through double-buffered slots with ready and credit flags.
-template <bool StageInKernel, int ExtraStageWarps = 0>
+template <bool StageInKernel, int ExtraStageWarps = 0, bool RemotePush = false>
 __global__ __launch_bounds__(ncclSymkMaxThreads + ExtraStageWarps * 32)
 void ddaReduceScatterHier(ncclSymkDevComm kcomm, hip_bfloat16 const* send, hip_bfloat16* recv, void* const* peers,
                           size_t count, size_t cellsPerBlock) {
   int rank = kcomm.devComm.rank;
   // Scale-up destinations have our parity. Our sibling stages the matching shards.
-  auto sibling = static_cast<hip_bfloat16*>(peers[rank ^ 1]);
+  static_assert(!RemotePush || (StageInKernel && ExtraStageWarps == 8));
+  auto stagedInput = static_cast<hip_bfloat16*>(peers[RemotePush ? rank : (rank ^ 1)]);
   size_t blockElts = cellsPerBlock * (NCCL_SYM_KERNEL_CELL_SIZE / sizeof(hip_bfloat16));
   size_t lo = blockIdx.x * blockElts;
   size_t hi = min(lo + blockElts, count);
@@ -157,7 +158,7 @@ void ddaReduceScatterHier(ncclSymkDevComm kcomm, hip_bfloat16 const* send, hip_b
   FuncSum<Acc> red(0);
   auto shard = [&] __device__(int copy, int dest) -> hip_bfloat16* {
     if (copy == 0) return const_cast<hip_bfloat16*>(send) + dest * count;
-    return sibling + (dest / 2) * count;
+    return stagedInput + (dest / 2) * count;
   };
   auto const& comm = kcomm.devComm;
   size_t const chunkBytes = kcomm.rsHierChunkSize;
@@ -188,14 +189,16 @@ void ddaReduceScatterHier(ncclSymkDevComm kcomm, hip_bfloat16 const* send, hip_b
   int warp = threadIdx.x / WARP_SIZE;
   static_assert(ExtraStageWarps == 0 ||
                 (StageInKernel && (ExtraStageWarps == 8 || ExtraStageWarps == 12 || ExtraStageWarps == 16)));
-  auto localScratch = static_cast<hip_bfloat16*>(peers[rank]);
+  auto stageDst = static_cast<hip_bfloat16*>(peers[RemotePush ? (rank ^ 1) : rank]);
 
   ncclCoopNamedBarrierInit();
   if constexpr (StageInKernel) {
     size_t primeHi = ExtraStageWarps != 0 ? min(hi, lo + RoundElts) : hi;
-    stageSiblingShards(send, localScratch, rank, shardCount, count, lo, primeHi, threadIdx.x, blockDim.x);
-    // Publish this block's slices before the matching sibling block pulls them.
+    stageSiblingShards(send, stageDst, rank, shardCount, count, lo, primeHi, threadIdx.x, blockDim.x);
+    // Every producing lane orders its remote stores before the CTA publishes readiness.
+    if constexpr (RemotePush) cuda::atomic_thread_fence(cuda::memory_order_release, cuda::thread_scope_system);
     bar.sync(ncclCoopCta(), cuda::memory_order_acq_rel);
+    if constexpr (RemotePush) cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_system);
   } else {
     bar.sync(ncclCoopCta(), cuda::memory_order_acquire);
   }
@@ -210,7 +213,7 @@ void ddaReduceScatterHier(ncclSymkDevComm kcomm, hip_bfloat16 const* send, hip_b
         size_t nextLo = lo + RoundElts;
         if (nextLo < hi) {
           ncclCoopWarpSpan copy(8, ExtraStageWarps, 2);
-          stageSiblingShards(send, localScratch, rank, shardCount, count, nextLo, min(hi, nextLo + RoundElts),
+          stageSiblingShards(send, stageDst, rank, shardCount, count, nextLo, min(hi, nextLo + RoundElts),
                              copy.thread_rank(), copy.size());
           cuda::atomic_thread_fence(cuda::memory_order_release, cuda::thread_scope_system);
           copy.sync();
@@ -232,6 +235,7 @@ void ddaReduceScatterHier(ncclSymkDevComm kcomm, hip_bfloat16 const* send, hip_b
       if (round != 0) {
         if (role.thread_rank() == 0) rsHierWaitFlags(comm, credit + nPeers, 1, seq + round + 1);
         role.sync();
+        if constexpr (RemotePush) cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_system);
       }
     }
     if (sender) {

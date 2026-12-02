@@ -33,6 +33,9 @@ RCCL_PARAM(DdaRsHierKernelCopyMaxBytes, "DDA_RS_HIER_KERNEL_COPY_MAX_BYTES", 16L
 // -1 selects the tuned split. Zero stages with the full CTA; 8, 12 and 16 add dedicated copy warps.
 RCCL_PARAM(DdaRsHierStageWarps, "DDA_RS_HIER_STAGE_WARPS", -1);
 
+// Push packed shards into the sibling scratch in the eight-copy-warp fused kernel.
+RCCL_PARAM(DdaRsHierRemotePush, "DDA_RS_HIER_REMOTE_PUSH", 0);
+
 namespace {
 
 using nccl_dda_detail::DdaFabricBarrierState;
@@ -70,7 +73,10 @@ static ncclResult_t launchHier(const void* send, void* recv, size_t count, ncclC
     auto stageWarps = rcclParamDdaRsHierStageWarps();
     if (stageWarps == -1) stageWarps = tunedSize ? 8 : 0;
     switch (stageWarps) {
-    case 8:  kernel = dda::hier_rs::ddaReduceScatterHier<true, 8>;  break;
+    case 8:
+      kernel = rcclParamDdaRsHierRemotePush() == 1 ? dda::hier_rs::ddaReduceScatterHier<true, 8, true>
+                                                   : dda::hier_rs::ddaReduceScatterHier<true, 8>;
+      break;
     case 12: kernel = dda::hier_rs::ddaReduceScatterHier<true, 12>; break;
     case 16: kernel = dda::hier_rs::ddaReduceScatterHier<true, 16>; break;
     default: stageWarps = 0; break;
