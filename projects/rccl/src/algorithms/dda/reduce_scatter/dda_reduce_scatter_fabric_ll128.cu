@@ -6,11 +6,13 @@
  * dda_all_reduce_fabric_ll.cu. Messages up to the peer-parallel cap take the
  * ddaReduceScatterFabricLL128PeerPar kernel (reduce_scatter_dda_fabric_ll128_peerpar.h),
  * larger ones the batched ddaReduceScatterFabricLL128 kernel (reduce_scatter_dda_fabric_ll128.h).
+ * Also the hierarchical LL128 kernel for partitioned cards (reduce_scatter_dda_fabric_hier_ll128.h).
  * See LICENSE.txt for license information.
  ************************************************************************/
 
 #include "algorithms/dda/reduce_scatter/dda_reduce_scatter.h"
 
+#include "algorithms/dda/reduce_scatter/reduce_scatter_dda_fabric_hier_ll128.h"
 #include "algorithms/dda/reduce_scatter/reduce_scatter_dda_fabric_ll128.h"
 #include "algorithms/dda/reduce_scatter/reduce_scatter_dda_fabric_ll128_peerpar.h"
 #include "checks.h"
@@ -165,7 +167,121 @@ static ncclResult_t ncclReduceScatterDdaFabricLL128Typed(const void* sendbuff, v
   return ncclSuccess;
 }
 
+// Package size and count of the hierarchical kernel, and its shard slot; zeros where the comm isn't hierarchical.
+struct DdaHierLL128RsGeo {
+  int scaleIn = 0;
+  int nGroups = 0;
+  size_t slotWords = 0;
+};
+
+static DdaHierLL128RsGeo ddaHierLL128RsGeo(ncclComm* comm) {
+  DdaHierLL128RsGeo g;
+  if (!ncclSymkHierAvailable(comm)) return g;
+  const int nRanks = comm->nRanks;
+  const int scaleIn = computeHierScaleInSize(comm);
+  if (scaleIn < 2 || nRanks % scaleIn != 0 || nRanks / scaleIn < 2) return g;
+  g.scaleIn = scaleIn;
+  g.nGroups = nRanks / scaleIn;
+  g.slotWords = dda::common::ddaHierLL128RsSlotWords(ddaBankSize(comm->ddaScratchBytes), g.scaleIn, g.nGroups);
+  return g;
+}
+
+// Warp-per-slice grid, as the batched flat kernel's.
+static inline dim3 ddaHierLL128RsGrid(ncclComm* comm, size_t shardBytes, unsigned threads) {
+  const size_t slices = ddaLL128Slices(shardBytes);
+  const size_t slicesPerBlock = threads / (unsigned)kDdaLL128Warp;
+  size_t blocks = (slices + slicesPerBlock - 1) / slicesPerBlock;
+  blocks = std::min<size_t>(blocks, (size_t)std::max(comm->ddaFabricMaxBlocks, 1));
+  blocks = std::min<size_t>(blocks, (size_t)std::max(comm->ddaLLEpochLen, 1));
+  return dim3((unsigned)std::max<size_t>(blocks, 1));
+}
+
+template <typename T>
+static ncclResult_t ncclReduceScatterDdaFabricHierLL128Typed(const void* sendbuff, void* recvbuff, size_t recvcount,
+                                                             ncclComm* comm, cudaStream_t stream) {
+  const DdaHierLL128RsGeo g = ddaHierLL128RsGeo(comm);
+  if (g.scaleIn == 0) return ncclInvalidArgument;
+  const size_t shardBytes = recvcount * sizeof(T);
+  const size_t slices = ddaLL128Slices(shardBytes);
+  const size_t bankSize = ddaBankSize(comm->ddaScratchBytes);
+  const unsigned threads = ddaLL128RSThreads(comm);
+  const dim3 grid = ddaHierLL128RsGrid(comm, shardBytes, threads);
+
+  T** peers = reinterpret_cast<T**>(comm->ddaPeerPtrsDev);
+  // The epoch every other LL/LL128 tier uses, so no tier accepts a line another left.
+  uint32_t* epochDev = comm->ddaLLEpochDev;
+  const int epochLen = comm->ddaLLEpochLen;
+
+  INFO(NCCL_COLL,
+       "DDA fabric ReduceScatter hierarchical LL128: nRanks=%d scaleIn=%d groups=%d shardBytes=%zu slices=%zu "
+       "grid=%u block=%u slotWords=%zu bankSize=%zu",
+       comm->nRanks, g.scaleIn, g.nGroups, shardBytes, slices, grid.x, threads, g.slotWords, bankSize);
+
+  const dda::common::DdaKernelParams params{comm->abortFlagDev};
+  const hipEvent_t stopEvent = rcclTakeAddonStopEvent(comm);
+  const auto launch = [&](auto kernel) {
+    hipExtLaunchKernelGGL(kernel, grid, dim3(threads), 0, stream, /*startEvent=*/nullptr, stopEvent, /*flags=*/0, peers,
+                          static_cast<T*>(recvbuff), static_cast<const T*>(sendbuff), shardBytes, comm->rank,
+                          g.scaleIn, g.nGroups, epochDev, epochLen, slices, bankSize, params);
+  };
+  // <2, 4> and <2, 8>: 8 and 16 ranks on DPX cards, unrolled; <0, 0>: runtime fallback.
+  if (g.scaleIn == 2 && g.nGroups == 4) {
+    launch(dda::common::ddaReduceScatterFabricHierLL128<T, 2, 4>);
+  } else if (g.scaleIn == 2 && g.nGroups == 8) {
+    launch(dda::common::ddaReduceScatterFabricHierLL128<T, 2, 8>);
+  } else {
+    launch(dda::common::ddaReduceScatterFabricHierLL128<T, 0, 0>);
+  }
+  CUDACHECK(cudaGetLastError());
+  return ncclSuccess;
+}
+
 } // namespace
+
+size_t ncclReduceScatterDdaFabricHierLL128MaxBytes(ncclComm* comm) {
+  if (!rcclParamDdaRsHierLL128() || comm == nullptr || comm->ddaFabricMemHandler == nullptr ||
+      comm->ddaScratch == nullptr || comm->ddaPeerPtrsDev == nullptr || comm->ddaLLEpochDev == nullptr ||
+      comm->ddaLLEpochLen < 1) {
+    return 0;
+  }
+  const DdaHierLL128RsGeo g = ddaHierLL128RsGeo(comm);
+  if (g.scaleIn == 0) return 0;
+  // Whole message: nRanks shards, each fitting a slot.
+  const size_t cap = dda::common::ddaLL128SlotPayloadBytes(g.slotWords) * (size_t)comm->nRanks;
+  const int64_t user = rcclParamDdaRsHierLL128MaxBytes();
+  return user > 0 ? std::min(cap, (size_t)user) : cap;
+}
+
+bool ncclReduceScatterDdaFabricHierLL128Eligible(ncclComm* comm, const void* sendbuff, void* recvbuff,
+                                                 size_t recvcount, ncclDataType_t datatype, ncclRedOp_t op) {
+  if (recvcount == 0 || op != ncclSum) return false;
+  if (datatype != ncclFloat32 && datatype != ncclFloat16 && datatype != ncclBfloat16) return false;
+  const size_t shardBytes = recvcount * ncclTypeSize(datatype);
+  // 16B wire chunks, as the flat LL128 kernel.
+  if (shardBytes % 16 != 0 || !dda::common::ddaUserBuffers16ByteAligned(sendbuff, recvbuff)) return false;
+  const size_t maxBytes = ncclReduceScatterDdaFabricHierLL128MaxBytes(comm);
+  return maxBytes != 0 && shardBytes * (size_t)comm->nRanks <= maxBytes;
+}
+
+uint32_t ncclReduceScatterDdaFabricHierLL128Blocks(ncclComm* comm, size_t recvcount, ncclDataType_t datatype) {
+  return ddaHierLL128RsGrid(comm, recvcount * ncclTypeSize(datatype), ddaLL128RSThreads(comm)).x;
+}
+
+ncclResult_t ncclReduceScatterDdaFabricHierLL128(const void* sendbuff, void* recvbuff, size_t recvcount,
+                                                 ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm,
+                                                 cudaStream_t stream) {
+  (void)op;
+  switch (datatype) {
+  case ncclFloat32:
+    return ncclReduceScatterDdaFabricHierLL128Typed<float>(sendbuff, recvbuff, recvcount, comm, stream);
+  case ncclFloat16:
+    return ncclReduceScatterDdaFabricHierLL128Typed<half>(sendbuff, recvbuff, recvcount, comm, stream);
+  case ncclBfloat16:
+    return ncclReduceScatterDdaFabricHierLL128Typed<bf16>(sendbuff, recvbuff, recvcount, comm, stream);
+  default:
+    return ncclInvalidArgument;
+  }
+}
 
 bool ncclReduceScatterDdaFabricLL128Eligible(ncclComm* comm, const void* sendbuff, void* recvbuff, size_t recvcount,
                                              ncclDataType_t datatype, ncclRedOp_t op) {

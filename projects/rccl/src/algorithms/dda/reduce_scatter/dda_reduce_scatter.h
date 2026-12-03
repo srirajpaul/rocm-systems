@@ -76,4 +76,16 @@ ncclResult_t ncclReduceScatterDdaFabricLL128(const void* sendbuff, void* recvbuf
 // operands. Mirrors the launch grid math so reporting reflects real occupancy.
 uint32_t ncclReduceScatterDdaFabricLL128Blocks(ncclComm* comm, size_t recvcount, ncclDataType_t datatype);
 
+// Hierarchical LL128-protocol fabric path for partitioned cards: within-package copies, then one partial sum per
+// other package, all pushed as LL128 lines (no barrier). Off unless RCCL_DDA_RS_HIER_LL128.
+bool ncclReduceScatterDdaFabricHierLL128Eligible(ncclComm* comm, const void* sendbuff, void* recvbuff,
+                                                 size_t recvcount, ncclDataType_t datatype, ncclRedOp_t op);
+ncclResult_t ncclReduceScatterDdaFabricHierLL128(const void* sendbuff, void* recvbuff, size_t recvcount,
+                                                 ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm,
+                                                 cudaStream_t stream);
+// Largest whole message the tier takes (scratch fit, RCCL_DDA_RS_HIER_LL128_MAX_BYTES); 0 when off.
+size_t ncclReduceScatterDdaFabricHierLL128MaxBytes(ncclComm* comm);
+// Grid blocks its launcher would use.
+uint32_t ncclReduceScatterDdaFabricHierLL128Blocks(ncclComm* comm, size_t recvcount, ncclDataType_t datatype);
+
 #endif

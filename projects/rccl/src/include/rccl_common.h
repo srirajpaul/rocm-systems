@@ -99,6 +99,7 @@ typedef enum {
   RCCL_SYMMETRIC_TDM,
   RCCL_AG_GIN_SDMA,     // AllGather via GIN LSA/SDMA
   RCCL_DDA_FABRIC_HIER, // DDA fabric, hierarchical (partitioned cards)
+  RCCL_DDA_FABRIC_HIER_LL128, // DDA fabric, hierarchical, LL128 protocol (partitioned cards)
   RCCL_ALGO_COUNT
 } rcclAddonAlgos_t;
 
@@ -372,6 +373,9 @@ RCCL_PARAM_DECLARE(DdaLL128Threshold);
 RCCL_PARAM_DECLARE(DdaRsHier);
 RCCL_PARAM_DECLARE(DdaRsHierMinBytes);
 RCCL_PARAM_DECLARE(DdaRsHierMaxBytes);
+RCCL_PARAM_DECLARE(DdaRsHierLL128);
+RCCL_PARAM_DECLARE(DdaRsHierLL128MinBytes);
+RCCL_PARAM_DECLARE(DdaRsHierLL128MaxBytes);
 RCCL_PARAM_DECLARE(DdaEnable);
 // Defined in enqueue.cc. When 0, addon launches through rcclAddonLaunch skip doneEvent
 // wait/record; destroy/abort must device-sync before tearing down peer mappings.

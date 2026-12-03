@@ -126,6 +126,11 @@ RCCL_PARAM(DdaBcAllowIpc, "DDA_BC_ALLOW_IPC", 0);
 RCCL_PARAM(DdaRsHier, "DDA_RS_HIER", 0);
 RCCL_PARAM(DdaRsHierMinBytes, "DDA_RS_HIER_MIN_BYTES", 0);
 RCCL_PARAM(DdaRsHierMaxBytes, "DDA_RS_HIER_MAX_BYTES", 0);
+// Hierarchical LL128 ReduceScatter tier: off by default; when on, it takes messages in (MIN_BYTES, MAX_BYTES] that
+// fit its scratch slots (MAX_BYTES 0: the scratch fit alone), ahead of the flat LL128 tier.
+RCCL_PARAM(DdaRsHierLL128, "DDA_RS_HIER_LL128", 0);
+RCCL_PARAM(DdaRsHierLL128MinBytes, "DDA_RS_HIER_LL128_MIN_BYTES", 0);
+RCCL_PARAM(DdaRsHierLL128MaxBytes, "DDA_RS_HIER_LL128_MAX_BYTES", 0);
 // When set, bypass the per-arch tuning table entirely and use base-commit
 // env-var defaults for all thresholds (DDA, CE, symMaxR2).  Useful for
 // isolating arch-table effects without rebuilding.
@@ -1045,6 +1050,9 @@ ncclResult_t rcclGetAlgoName(int algo, const char** algoName) {
       break;
     case rcclAddonAlgos_t::RCCL_DDA_FABRIC_HIER:
       *algoName = "DDA-Hier";
+      break;
+    case rcclAddonAlgos_t::RCCL_DDA_FABRIC_HIER_LL128:
+      *algoName = "DDA-HierLL128";
       break;
     case rcclAddonAlgos_t::RCCL_GIN_SDMA:
       *algoName = "GIN-SDMA";
@@ -2794,8 +2802,9 @@ ncclResult_t rcclSelectReduceScatter(struct ncclComm* comm, const void* sendbuff
       rcclDdaVmmThresholdCtxTab(archTable, ncclFuncReduceScatter, rsWinRegType, /*graphMode=*/false, comm->nRanks);
     // The hierarchical tier runs up to its own cap, so the entry gate must admit it.
     const size_t rsDdaHierMax = ncclReduceScatterDdaFabricHierMaxBytes(comm);
-    const size_t rsDdaEntryMax =
-      std::max(rcclDdaEntryThresholdTab(archTable, ncclFuncReduceScatter, comm->nRanks), rsDdaHierMax);
+    const size_t rsDdaHierLL128Max = ncclReduceScatterDdaFabricHierLL128MaxBytes(comm);
+    const size_t rsDdaEntryMax = std::max({rcclDdaEntryThresholdTab(archTable, ncclFuncReduceScatter, comm->nRanks),
+                                           rsDdaHierMax, rsDdaHierLL128Max});
     if (!symEligible && rcclDdaEnabled(comm, totalBytes, rsDdaEntryMax, query, "RS")) {
       const bool ddaFabricArch   = IsArchMatch(comm->archName, "gfx1250");
       if (ddaFabricArch) {
@@ -2806,6 +2815,14 @@ ncclResult_t rcclSelectReduceScatter(struct ncclComm* comm, const void* sendbuff
           decision->algo = RCCL_DDA_FABRIC_LL;
           decision->protocol = NCCL_PROTO_LL;
           decision->nMaxChannels = ncclReduceScatterDdaFabricLLBlocks(comm, recvcount, datatype);
+          return rcclSelectDone("RS", query, decision);
+        }
+        if (rsDdaHierLL128Max != 0 && totalBytes > (size_t)rcclParamDdaRsHierLL128MinBytes() &&
+            totalBytes <= rsDdaHierLL128Max &&
+            ncclReduceScatterDdaFabricHierLL128Eligible(comm, sendbuff, recvbuff, recvcount, datatype, op)) {
+          decision->algo = RCCL_DDA_FABRIC_HIER_LL128;
+          decision->protocol = NCCL_PROTO_LL128;
+          decision->nMaxChannels = ncclReduceScatterDdaFabricHierLL128Blocks(comm, recvcount, datatype);
           return rcclSelectDone("RS", query, decision);
         }
         if (rsDdaLL128Max > 0 && totalBytes <= rsDdaLL128Max &&
