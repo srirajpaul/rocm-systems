@@ -13,6 +13,8 @@
 
 #include "algorithms/dda/reduce_scatter/reduce_scatter_dda_fabric_ll128.h"
 #include "algorithms/dda/reduce_scatter/reduce_scatter_dda_fabric_ll128_peerpar.h"
+#include "algorithms/dda/reduce_scatter/reduce_scatter_dda_fabric_hier_ll128.h"
+#include "sym_kernels.h"
 #include "checks.h"
 #include "comm.h"
 #include "debug.h"
@@ -31,6 +33,9 @@
 RCCL_PARAM(DdaLL128RSThreads, "DDA_LL128_RS_THREADS", 0);
 // Largest message the peer-parallel kernel takes, overriding the arch table. 0 keeps the batched kernel at every size.
 RCCL_PARAM(DdaLL128RSPeerMaxBytes, "DDA_LL128_RS_PEER_MAX_BYTES", kDdaThresholdUnset);
+
+// Enable the two-hop warp-per-slice kernel for eligible BF16 sum calls.
+RCCL_PARAM(DdaLL128RSHierPush, "DDA_LL128_RS_HIER_PUSH", 0);
 
 namespace {
 
@@ -66,6 +71,12 @@ static inline bool ddaLL128RsPeerParallel(const ncclComm* comm, size_t shardByte
   return bytes <= rcclDdaFabricRsLL128PeerMaxBytes(comm);
 }
 
+static bool ddaLL128RsHierPush(ncclComm* comm, ncclDataType_t datatype) {
+  return rcclParamDdaLL128RSHierPush() == 1 && datatype == ncclBfloat16 &&
+         comm->symkState.initialized && comm->symkState.kcomm.hierScaleInSize == 2 &&
+         ncclSymkHierGroups(comm) > 0;
+}
+
 // Launch shape of whichever kernel the message takes.
 struct DdaLL128RsGeom {
   dim3 grid;
@@ -75,13 +86,13 @@ struct DdaLL128RsGeom {
 
 // A warp (batched) or a warp group (peer-parallel) carries one slice, so blocks = ceil(slices / slicesPerBlock),
 // capped by the grid budget. More slices than the grid holds just means more passes through the slice loop.
-static inline DdaLL128RsGeom ddaReduceScatterFabricLL128Geom(ncclComm* comm, size_t shardBytes) {
+static inline DdaLL128RsGeom ddaReduceScatterFabricLL128Geom(ncclComm* comm, size_t shardBytes, bool hierPush) {
   const size_t slices = ddaLL128Slices(shardBytes);
   int nBlocksMax = comm->ddaFabricMaxBlocks;
   if (nBlocksMax < 1) {
     nBlocksMax = 1;
   }
-  const bool peerPar = ddaLL128RsPeerParallel(comm, shardBytes);
+  const bool peerPar = !hierPush && ddaLL128RsPeerParallel(comm, shardBytes);
   unsigned threads = 0;
   size_t slicesPerBlock = 0;
   if (peerPar) {
@@ -124,7 +135,8 @@ static ncclResult_t ncclReduceScatterDdaFabricLL128Typed(const void* sendbuff, v
   const size_t slices = ddaLL128Slices(shardBytes);
   const size_t bankSize = ddaBankSize(comm->ddaScratchBytes);
 
-  const DdaLL128RsGeom geom = ddaReduceScatterFabricLL128Geom(comm, shardBytes);
+  const bool hierPush = std::is_same<T, bf16>::value && ddaLL128RsHierPush(comm, ncclBfloat16);
+  const DdaLL128RsGeom geom = ddaReduceScatterFabricLL128Geom(comm, shardBytes, hierPush);
 
   T** peers = reinterpret_cast<T**>(comm->ddaPeerPtrsDev);
   // Same epoch counter every other LL/LL128 tier uses: they share a scratch
@@ -136,14 +148,18 @@ static ncclResult_t ncclReduceScatterDdaFabricLL128Typed(const void* sendbuff, v
   INFO(NCCL_COLL,
        "DDA fabric ReduceScatter LL128: nRanks=%d shardBytes=%zu slices=%zu grid=%u block=%u "
        "(%s, bankSize=%zu)",
-       nRanks, shardBytes, slices, geom.grid.x, geom.block.x, geom.peerPar ? "peer-parallel" : "warp-per-slice",
+       nRanks, shardBytes, slices, geom.grid.x, geom.block.x, hierPush ? "hierarchical-push" : (geom.peerPar ? "peer-parallel" : "warp-per-slice"),
        bankSize);
 
   const dda::common::DdaKernelParams params{comm->abortFlagDev};
   const hipEvent_t stopEvent = rcclTakeAddonStopEvent(comm);
-  // The two kernels take the same arguments.
+  // All variants use the same bank geometry and kernel arguments.
   const auto launch = [&](auto batched, auto peerPar) {
-    hipExtLaunchKernelGGL(geom.peerPar ? peerPar : batched, geom.grid, geom.block, 0, stream, /*startEvent=*/nullptr,
+    auto kernel = geom.peerPar ? peerPar : batched;
+    if constexpr (std::is_same<T, bf16>::value) {
+      if (hierPush) kernel = dda::common::ddaReduceScatterFabricHierLL128;
+    }
+    hipExtLaunchKernelGGL(kernel, geom.grid, geom.block, 0, stream, /*startEvent=*/nullptr,
                           stopEvent, /*flags=*/0, peers, static_cast<T*>(recvbuff), static_cast<const T*>(sendbuff),
                           shardBytes, comm->rank, nRanks, epochDev, epochLen, slices, bankSize, params);
   };
@@ -219,7 +235,8 @@ bool ncclReduceScatterDdaFabricLL128Eligible(ncclComm* comm, const void* sendbuf
 }
 
 uint32_t ncclReduceScatterDdaFabricLL128Blocks(ncclComm* comm, size_t recvcount, ncclDataType_t datatype) {
-  const dim3 grid = ddaReduceScatterFabricLL128Geom(comm, recvcount * ncclTypeSize(datatype)).grid;
+  const size_t shardBytes = recvcount * ncclTypeSize(datatype);
+  const dim3 grid = ddaReduceScatterFabricLL128Geom(comm, shardBytes, ddaLL128RsHierPush(comm, datatype)).grid;
   return grid.x * grid.y;
 }
 

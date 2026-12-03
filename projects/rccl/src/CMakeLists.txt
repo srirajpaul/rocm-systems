@@ -186,6 +186,7 @@ set(SRC_FILES
   algorithms/dda/reduce_scatter/reduce_scatter_dda_fabric_hier.h
   algorithms/dda/reduce_scatter/reduce_scatter_dda_fabric_ll.h
   algorithms/dda/reduce_scatter/reduce_scatter_dda_fabric_ll128.h
+  algorithms/dda/reduce_scatter/reduce_scatter_dda_fabric_hier_ll128.h
   algorithms/gin/gin_all_gather.h
   algorithms/dda/reduce_scatter/reduce_scatter_dda_fabric_ll128_peerpar.h
   algorithms/dda/reduce_scatter/reduce_scatter_dda_fabric_ll_spread.h
