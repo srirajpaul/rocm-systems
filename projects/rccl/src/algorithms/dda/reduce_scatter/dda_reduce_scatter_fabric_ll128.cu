@@ -224,11 +224,15 @@ static ncclResult_t ncclReduceScatterDdaFabricHierLL128Typed(const void* sendbuf
                           static_cast<T*>(recvbuff), static_cast<const T*>(sendbuff), shardBytes, comm->rank,
                           g.scaleIn, g.nGroups, epochDev, epochLen, slices, bankSize, params);
   };
-  // <2, 4> and <2, 8>: 8 and 16 ranks on DPX cards, unrolled; <0, 0>: runtime fallback.
+  // <2, 4>, <2, 8>, <2, 16> and <2, 32>: 8, 16, 32 and 64 ranks on DPX cards, unrolled; <0, 0>: runtime fallback.
   if (g.scaleIn == 2 && g.nGroups == 4) {
     launch(dda::common::ddaReduceScatterFabricHierLL128<T, 2, 4>);
   } else if (g.scaleIn == 2 && g.nGroups == 8) {
     launch(dda::common::ddaReduceScatterFabricHierLL128<T, 2, 8>);
+  } else if (g.scaleIn == 2 && g.nGroups == 16) {
+    launch(dda::common::ddaReduceScatterFabricHierLL128<T, 2, 16>);
+  } else if (g.scaleIn == 2 && g.nGroups == 32) {
+    launch(dda::common::ddaReduceScatterFabricHierLL128<T, 2, 32>);
   } else {
     launch(dda::common::ddaReduceScatterFabricHierLL128<T, 0, 0>);
   }
