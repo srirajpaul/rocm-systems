@@ -28,11 +28,15 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 // Batched kernel block size, overriding the table: a multiple of the warp up to kDdaLL128RsMaxThreads, else ignored.
 RCCL_PARAM(DdaLL128RSThreads, "DDA_LL128_RS_THREADS", 0);
 // Largest message the peer-parallel kernel takes, overriding the arch table. 0 keeps the batched kernel at every size.
 RCCL_PARAM(DdaLL128RSPeerMaxBytes, "DDA_LL128_RS_PEER_MAX_BYTES", kDdaThresholdUnset);
+// Hierarchical LL128 kernel: how each warp orders its slices' phases (DdaHierLL128RsPipe); 0 one phase at a time,
+// 1 pushes and sends pipelined, 2 (default) finishes pipelined too. Anything else is 0.
+RCCL_PARAM(DdaRsHierLL128Pipe, "DDA_RS_HIER_LL128_PIPE", 2);
 
 namespace {
 
@@ -212,10 +216,15 @@ static ncclResult_t ncclReduceScatterDdaFabricHierLL128Typed(const void* sendbuf
   uint32_t* epochDev = comm->ddaLLEpochDev;
   const int epochLen = comm->ddaLLEpochLen;
 
+  const int64_t pipeParam = rcclParamDdaRsHierLL128Pipe();
+  const int pipe = pipeParam == dda::common::kDdaHierLL128RsPipeAB || pipeParam == dda::common::kDdaHierLL128RsPipeABC ?
+                     (int)pipeParam :
+                     dda::common::kDdaHierLL128RsPhased;
+
   INFO(NCCL_COLL,
        "DDA fabric ReduceScatter hierarchical LL128: nRanks=%d scaleIn=%d groups=%d shardBytes=%zu slices=%zu "
-       "grid=%u block=%u slotWords=%zu bankSize=%zu",
-       comm->nRanks, g.scaleIn, g.nGroups, shardBytes, slices, grid.x, threads, g.slotWords, bankSize);
+       "grid=%u block=%u slotWords=%zu bankSize=%zu pipe=%d",
+       comm->nRanks, g.scaleIn, g.nGroups, shardBytes, slices, grid.x, threads, g.slotWords, bankSize, pipe);
 
   const dda::common::DdaKernelParams params{comm->abortFlagDev};
   const hipEvent_t stopEvent = rcclTakeAddonStopEvent(comm);
@@ -225,16 +234,26 @@ static ncclResult_t ncclReduceScatterDdaFabricHierLL128Typed(const void* sendbuf
                           g.scaleIn, g.nGroups, epochDev, epochLen, slices, bankSize, params);
   };
   // <2, 4>, <2, 8>, <2, 16> and <2, 32>: 8, 16, 32 and 64 ranks on DPX cards, unrolled; <0, 0>: runtime fallback.
-  if (g.scaleIn == 2 && g.nGroups == 4) {
-    launch(dda::common::ddaReduceScatterFabricHierLL128<T, 2, 4>);
-  } else if (g.scaleIn == 2 && g.nGroups == 8) {
-    launch(dda::common::ddaReduceScatterFabricHierLL128<T, 2, 8>);
-  } else if (g.scaleIn == 2 && g.nGroups == 16) {
-    launch(dda::common::ddaReduceScatterFabricHierLL128<T, 2, 16>);
-  } else if (g.scaleIn == 2 && g.nGroups == 32) {
-    launch(dda::common::ddaReduceScatterFabricHierLL128<T, 2, 32>);
+  const auto launchShape = [&](auto pipeTag) {
+    constexpr int P = decltype(pipeTag)::value;
+    if (g.scaleIn == 2 && g.nGroups == 4) {
+      launch(dda::common::ddaReduceScatterFabricHierLL128<T, 2, 4, P>);
+    } else if (g.scaleIn == 2 && g.nGroups == 8) {
+      launch(dda::common::ddaReduceScatterFabricHierLL128<T, 2, 8, P>);
+    } else if (g.scaleIn == 2 && g.nGroups == 16) {
+      launch(dda::common::ddaReduceScatterFabricHierLL128<T, 2, 16, P>);
+    } else if (g.scaleIn == 2 && g.nGroups == 32) {
+      launch(dda::common::ddaReduceScatterFabricHierLL128<T, 2, 32, P>);
+    } else {
+      launch(dda::common::ddaReduceScatterFabricHierLL128<T, 0, 0, P>);
+    }
+  };
+  if (pipe == dda::common::kDdaHierLL128RsPipeABC) {
+    launchShape(std::integral_constant<int, dda::common::kDdaHierLL128RsPipeABC>{});
+  } else if (pipe == dda::common::kDdaHierLL128RsPipeAB) {
+    launchShape(std::integral_constant<int, dda::common::kDdaHierLL128RsPipeAB>{});
   } else {
-    launch(dda::common::ddaReduceScatterFabricHierLL128<T, 0, 0>);
+    launchShape(std::integral_constant<int, dda::common::kDdaHierLL128RsPhased>{});
   }
   CUDACHECK(cudaGetLastError());
   return ncclSuccess;
