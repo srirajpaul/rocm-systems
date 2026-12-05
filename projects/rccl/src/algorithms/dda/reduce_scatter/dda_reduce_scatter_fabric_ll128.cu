@@ -48,9 +48,10 @@ RCCL_PARAM(DdaRsHierLL128SendWarps, "DDA_RS_HIER_LL128_SEND_WARPS", 0);
 // Hierarchical LL128 kernel: 1 runs a shard longer than a scratch slot in one launch, reusing the slot as a ring with
 // credits (pipe 2 and role warps; other pipes chunk); 2 makes that one ring over the whole scratch, no banks, its
 // slice ids running on across launches so the next launch reuses positions on the same credits. RING_WINDOW is the
-// ring slices per warp the grid keeps, at least 3 with pipe 2 (its deadlock bound) and 1 with role warps.
+// ring slices per warp the grid keeps (per warp of a role with role warps), at least 3 with pipe 2 (its deadlock bound)
+// and 1 with role warps; 0 (default) takes those minimums.
 RCCL_PARAM(DdaRsHierLL128Ring, "DDA_RS_HIER_LL128_RING", 0);
-RCCL_PARAM(DdaRsHierLL128RingWindow, "DDA_RS_HIER_LL128_RING_WINDOW", 3);
+RCCL_PARAM(DdaRsHierLL128RingWindow, "DDA_RS_HIER_LL128_RING_WINDOW", 0);
 
 namespace {
 
@@ -255,12 +256,26 @@ static ncclResult_t ncclReduceScatterDdaFabricHierLL128Typed(const void* sendbuf
   // A shard larger than a slot runs as nChunks launches on equal 16-byte-aligned parts of every shard.
   const size_t slotBytes = dda::common::ddaLL128SlotPayloadBytes(g.slotWords) / 16 * 16;
   if (slotBytes == 0) return ncclInvalidArgument;
-  // On the slot ring a longer shard runs in one launch, on a grid of at most ring / (window x warps) blocks; if not
-  // one block fits, it chunks.
-  const size_t ringSlices = g.slotWords / (size_t)kDdaLL128WireWordsPerSlice;
+  // Role warps: each role gets at least a warp; the scarcest one has about a slice per warp at the largest grid.
   const int roles = rcclParamDdaRsHierLL128Roles() ? 1 : 0;
+  const int nw = (int)(threads / kDdaLL128Warp);
+  int pushW = 0, sendW = 0;
+  if (roles) {
+    if (nw < 3) return ncclInvalidArgument;
+    pushW = (int)rcclParamDdaRsHierLL128PushWarps();
+    sendW = (int)rcclParamDdaRsHierLL128SendWarps();
+    if (pushW <= 0) pushW = std::max(1, nw * 3 / 8);
+    if (sendW <= 0) sendW = std::max(1, nw * 3 / 8);
+    pushW = std::min(pushW, nw - 2);
+    sendW = std::min(sendW, nw - 1 - pushW);
+  }
+  // On the slot ring a longer shard runs in one launch, on a grid of at most ring / (window x warps) blocks, counting
+  // the warps of the largest role with role warps (each role takes all the slices with its own warps); if not one
+  // block fits, it chunks.
+  const size_t ringSlices = g.slotWords / (size_t)kDdaLL128WireWordsPerSlice;
   const int64_t window = std::max<int64_t>(rcclParamDdaRsHierLL128RingWindow(), roles ? 1 : 3);
-  const size_t ringBlocks = ringSlices / ((size_t)window * (size_t)(threads / (unsigned)kDdaLL128Warp));
+  const int ringWarps = roles ? std::max({pushW, sendW, nw - pushW - sendW}) : nw;
+  const size_t ringBlocks = ringSlices / ((size_t)window * (size_t)ringWarps);
   const bool ring = shardBytes > slotBytes && ddaHierLL128RsRing() && ringBlocks >= 1;
   const size_t nChunks = ring ? 1 : (shardBytes + slotBytes - 1) / slotBytes;
   const size_t chunkBytes = ring ? shardBytes : ((shardBytes + nChunks - 1) / nChunks + 15) / 16 * 16;
@@ -285,14 +300,6 @@ static ncclResult_t ncclReduceScatterDdaFabricHierLL128Typed(const void* sendbuf
   const hipEvent_t stopEvent = rcclTakeAddonStopEvent(comm);
 
   if (roles) {
-    // Each role gets at least a warp; the scarcest one has about a slice per warp at the largest grid.
-    const int nw = (int)(threads / kDdaLL128Warp);
-    if (nw < 3) return ncclInvalidArgument;
-    int pushW = (int)rcclParamDdaRsHierLL128PushWarps(), sendW = (int)rcclParamDdaRsHierLL128SendWarps();
-    if (pushW <= 0) pushW = std::max(1, nw * 3 / 8);
-    if (sendW <= 0) sendW = std::max(1, nw * 3 / 8);
-    pushW = std::min(pushW, nw - 2);
-    sendW = std::min(sendW, nw - 1 - pushW);
     const int minW = std::min({pushW, sendW, nw - pushW - sendW});
     INFO(NCCL_COLL, "DDA fabric ReduceScatter hierarchical LL128 roles: push/send/finish warps=%d/%d/%d", pushW, sendW,
          nw - pushW - sendW);
