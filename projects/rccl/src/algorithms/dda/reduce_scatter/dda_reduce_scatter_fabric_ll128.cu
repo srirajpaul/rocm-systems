@@ -40,6 +40,11 @@ RCCL_PARAM(DdaRsHierLL128Pipe, "DDA_RS_HIER_LL128_PIPE", 2);
 // Hierarchical LL128 kernel: 1 lets a message whose shard does not fit a scratch slot run as several launches, each on
 // an equal part of every shard; 0 (default) leaves it to the next tier.
 RCCL_PARAM(DdaRsHierLL128Chunk, "DDA_RS_HIER_LL128_CHUNK", 0);
+// Hierarchical LL128 kernel: 1 gives each warp one phase (push, send or finish) instead of pipelining all three;
+// PUSH_WARPS and SEND_WARPS split a block, the rest finish (0: about 3/8, 3/8 and the rest).
+RCCL_PARAM(DdaRsHierLL128Roles, "DDA_RS_HIER_LL128_ROLES", 0);
+RCCL_PARAM(DdaRsHierLL128PushWarps, "DDA_RS_HIER_LL128_PUSH_WARPS", 0);
+RCCL_PARAM(DdaRsHierLL128SendWarps, "DDA_RS_HIER_LL128_SEND_WARPS", 0);
 
 namespace {
 
@@ -234,6 +239,49 @@ static ncclResult_t ncclReduceScatterDdaFabricHierLL128Typed(const void* sendbuf
 
   const dda::common::DdaKernelParams params{comm->abortFlagDev};
   const hipEvent_t stopEvent = rcclTakeAddonStopEvent(comm);
+
+  if (rcclParamDdaRsHierLL128Roles()) {
+    // Each role gets at least a warp; the scarcest one has about a slice per warp at the largest grid.
+    const int nw = (int)(threads / kDdaLL128Warp);
+    if (nw < 3) return ncclInvalidArgument;
+    int pushW = (int)rcclParamDdaRsHierLL128PushWarps(), sendW = (int)rcclParamDdaRsHierLL128SendWarps();
+    if (pushW <= 0) pushW = std::max(1, nw * 3 / 8);
+    if (sendW <= 0) sendW = std::max(1, nw * 3 / 8);
+    pushW = std::min(pushW, nw - 2);
+    sendW = std::min(sendW, nw - 1 - pushW);
+    const int minW = std::min({pushW, sendW, nw - pushW - sendW});
+    INFO(NCCL_COLL, "DDA fabric ReduceScatter hierarchical LL128 roles: push/send/finish warps=%d/%d/%d", pushW, sendW,
+         nw - pushW - sendW);
+    const auto launchRoles = [&](auto kernel) {
+      for (size_t off = 0; off < shardBytes; off += chunkBytes) {
+        const size_t len = std::min(chunkBytes, shardBytes - off);
+        const size_t slices = ddaLL128Slices(len);
+        size_t blocks = (slices + minW - 1) / minW;
+        blocks = std::min<size_t>(blocks, (size_t)std::max(comm->ddaFabricMaxBlocks, 1));
+        blocks = std::min<size_t>(blocks, (size_t)std::max(comm->ddaLLEpochLen, 1));
+        hipExtLaunchKernelGGL(kernel, dim3((unsigned)std::max<size_t>(blocks, 1)), dim3(threads), 0, stream,
+                              /*startEvent=*/nullptr, off + len == shardBytes ? stopEvent : nullptr, /*flags=*/0,
+                              peers, reinterpret_cast<T*>(static_cast<char*>(recvbuff) + off),
+                              reinterpret_cast<const T*>(static_cast<const char*>(sendbuff) + off), len, shardBytes,
+                              comm->rank, g.scaleIn, g.nGroups, epochDev, epochLen, slices, bankSize, params, pushW,
+                              sendW);
+      }
+    };
+    if (g.scaleIn == 2 && g.nGroups == 4) {
+      launchRoles(dda::common::ddaReduceScatterFabricHierLL128Roles<T, 2, 4>);
+    } else if (g.scaleIn == 2 && g.nGroups == 8) {
+      launchRoles(dda::common::ddaReduceScatterFabricHierLL128Roles<T, 2, 8>);
+    } else if (g.scaleIn == 2 && g.nGroups == 16) {
+      launchRoles(dda::common::ddaReduceScatterFabricHierLL128Roles<T, 2, 16>);
+    } else if (g.scaleIn == 2 && g.nGroups == 32) {
+      launchRoles(dda::common::ddaReduceScatterFabricHierLL128Roles<T, 2, 32>);
+    } else {
+      launchRoles(dda::common::ddaReduceScatterFabricHierLL128Roles<T, 0, 0>);
+    }
+    CUDACHECK(cudaGetLastError());
+    return ncclSuccess;
+  }
+
   // Each launch reduces bytes [off, off + len) of every shard; the stop event goes with the last one.
   const auto launch = [&](auto kernel) {
     for (size_t off = 0; off < shardBytes; off += chunkBytes) {

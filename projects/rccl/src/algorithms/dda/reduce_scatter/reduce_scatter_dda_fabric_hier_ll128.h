@@ -282,4 +282,45 @@ __launch_bounds__(kDdaHierLL128RsMaxThreads) __global__ void ddaReduceScatterFab
   ddaSetLLEpoch(epochDev, epochLen, blockIdx.x, gridDim.x, flag32);
 }
 
+// The same three phases with each warp given one of them: warps [0, pushWarps) push, the next sendWarps send, the rest
+// finish. Each role sweeps all the slices with a grid-wide index of its own, so its in-card pushes, cross-card sends
+// and finishes run at once with no sync inside the block; they couple only through the lines. Pushers never wait,
+// senders wait on the package peers' pushers and finishers on those and the other packages' senders, so with every
+// block resident no role waits on itself.
+template <typename T, int ScaleIn, int NGroups>
+__launch_bounds__(kDdaHierLL128RsMaxThreads) __global__ void ddaReduceScatterFabricHierLL128Roles(
+  T* const* __restrict__ peerScratch, T* __restrict__ recvbuff, const T* __restrict__ sendbuff, size_t shardBytes,
+  size_t srcStride, int rank, int scaleInRt, int nGroupsRt, uint32_t* __restrict__ epochDev, int epochLen,
+  size_t slicesTotal, size_t bankSize, DdaKernelParams params, int pushWarps, int sendWarps) {
+#if defined(__gfx1250__) || defined(__gfx1250_strict__)
+  const int warp = __builtin_amdgcn_readfirstlane(threadIdx.x / kDdaLL128Warp);
+#else
+  const int warp = threadIdx.x / kDdaLL128Warp;
+#endif
+  const int nwarps = blockDim.x / kDdaLL128Warp;
+  const uint32_t flag32 = ddaGetLLEpochInc(epochDev, blockIdx.x, 1);
+  const DdaHierLL128Rs<T, ScaleIn, NGroups> rs(peerScratch, recvbuff, sendbuff, shardBytes, srcStride, rank,
+                                               scaleInRt, nGroupsRt, flag32, bankSize, params);
+
+  const int role = warp < pushWarps ? 0 : warp < pushWarps + sendWarps ? 1 : 2;
+  const int first = role == 0 ? 0 : role == 1 ? pushWarps : pushWarps + sendWarps;
+  const int roleWarps = role == 0 ? pushWarps : role == 1 ? sendWarps : nwarps - pushWarps - sendWarps;
+  const size_t idx = (size_t)blockIdx.x * (size_t)roleWarps + (size_t)(warp - first);
+  const size_t stride = (size_t)gridDim.x * (size_t)roleWarps;
+
+  if (role == 0) {
+    for (size_t s = idx; s < slicesTotal; s += stride) rs.push(s);
+  } else if (role == 1) {
+    bool ok = true;
+    for (size_t s = idx; s < slicesTotal && ok; s += stride) ok = rs.send(s);
+  } else {
+    bool ok = true;
+    for (size_t s = idx; s < slicesTotal && ok; s += stride) ok = rs.finish(s);
+  }
+
+  ddaLL128WaitStores();
+
+  ddaSetLLEpoch(epochDev, epochLen, blockIdx.x, gridDim.x, flag32);
+}
+
 } // namespace dda::common
