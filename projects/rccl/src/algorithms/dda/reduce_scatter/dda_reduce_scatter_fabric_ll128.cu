@@ -52,6 +52,9 @@ RCCL_PARAM(DdaRsHierLL128SendWarps, "DDA_RS_HIER_LL128_SEND_WARPS", 0);
 // and 1 with role warps; 0 (default) takes those minimums.
 RCCL_PARAM(DdaRsHierLL128Ring, "DDA_RS_HIER_LL128_RING", 0);
 RCCL_PARAM(DdaRsHierLL128RingWindow, "DDA_RS_HIER_LL128_RING_WINDOW", 0);
+// Hierarchical LL128 kernel, pipe 2 with RING=1: 1 gives each warp its own ring positions, which the pipelined
+// schedule frees without credits (no credit waits or stores), with at least 5 ring slices per warp.
+RCCL_PARAM(DdaRsHierLL128RingImplicit, "DDA_RS_HIER_LL128_RING_IMPLICIT", 0);
 
 namespace {
 
@@ -273,7 +276,11 @@ static ncclResult_t ncclReduceScatterDdaFabricHierLL128Typed(const void* sendbuf
   // the warps of the largest role with role warps (each role takes all the slices with its own warps); if not one
   // block fits, it chunks.
   const size_t ringSlices = g.slotWords / (size_t)kDdaLL128WireWordsPerSlice;
-  const int64_t window = std::max<int64_t>(rcclParamDdaRsHierLL128RingWindow(), roles ? 1 : 3);
+  const int pipeNow = ddaHierLL128RsPipe();
+  const bool warpRings = rcclParamDdaRsHierLL128RingImplicit() && !roles && !g.shared &&
+                         pipeNow == dda::common::kDdaHierLL128RsPipeABC;
+  // Warp rings only on a launch that wraps, whose grid the window caps to 5 ring slices per warp.
+  const int64_t window = std::max<int64_t>(rcclParamDdaRsHierLL128RingWindow(), roles ? 1 : warpRings ? 5 : 3);
   const int ringWarps = roles ? std::max({pushW, sendW, nw - pushW - sendW}) : nw;
   const size_t ringBlocks = ringSlices / ((size_t)window * (size_t)ringWarps);
   const bool ring = shardBytes > slotBytes && ddaHierLL128RsRing() && ringBlocks >= 1;
@@ -345,7 +352,7 @@ static ncclResult_t ncclReduceScatterDdaFabricHierLL128Typed(const void* sendbuf
                             reinterpret_cast<T*>(static_cast<char*>(recvbuff) + off),
                             reinterpret_cast<const T*>(static_cast<const char*>(sendbuff) + off), len, shardBytes,
                             comm->rank, g.scaleIn, g.nGroups, epochDev, epochLen, ddaLL128Slices(len), bankSize,
-                            ringIds, params);
+                            ringIds, ring && warpRings ? 1 : 0, params);
     }
   };
   // <2, 4>, <2, 8>, <2, 16> and <2, 32>: 8, 16, 32 and 64 ranks on DPX cards, unrolled; <0, 0>: runtime fallback.
