@@ -60,21 +60,32 @@ constexpr size_t ddaHierLL128RsSlotWords(size_t bankSize, int scaleIn, int nGrou
   return bankSize / sizeof(uint64_t) / perPos * (size_t)kDdaLL128WireWordsPerSlice;
 }
 
-// Payload bytes of slice s of a shard, and its place in the slot ring: slice s takes position s % R in generation
-// s / R, so a shard longer than a slot reuses positions once their readers have credited them.
+// Payload bytes of slice s of a shard, and its place in the slot ring. The slice's id is s, or with a ring shared
+// across launches the launch's first id plus s; id i takes position i % R in generation i / R, so a shard longer than
+// a slot, or the next launch, reuses positions once their readers have credited them.
 struct DdaHierLL128Slice {
   size_t byte;
   size_t wire;
   size_t pos;
+  uint64_t id;
   uint32_t gen;
   int bytes;
-  __device__ __forceinline__ DdaHierLL128Slice(size_t s, size_t shardBytes, size_t ring)
-    : byte(s * (size_t)kDdaLL128DataBytesPerSlice), pos(s % ring), gen((uint32_t)(s / ring)) {
+  __device__ __forceinline__ DdaHierLL128Slice(size_t s, size_t shardBytes, size_t ring, uint64_t idBase)
+    : byte(s * (size_t)kDdaLL128DataBytesPerSlice), id(idBase + s) {
+    pos = (size_t)(id % ring);
+    gen = (uint32_t)(id / ring);
     wire = pos * (size_t)kDdaLL128WireWordsPerSlice;
     const size_t rem = shardBytes - byte;
     bytes = rem < (size_t)kDdaLL128DataBytesPerSlice ? (int)rem : kDdaLL128DataBytesPerSlice;
   }
 };
+
+// Set every slice-id cell this block owns (cell e belongs to block e % total) to the next launch's first id, as
+// ddaSetLLEpoch does for the epoch; the shared ring's ids then run on across launches.
+__device__ __forceinline__ void ddaHierLL128RsSetIds(uint64_t* __restrict__ ids, int len, int flatBlockId, int total,
+                                                     uint64_t next) {
+  for (int e = flatBlockId + (int)threadIdx.x * total; e < len; e += total * (int)blockDim.x) ids[e] = next;
+}
 
 // Wait for the loads before a credit store, which releases the lines they read.
 __device__ __forceinline__ void ddaHierLL128RsWaitLoads() {
@@ -105,6 +116,7 @@ struct DdaHierLL128Rs {
   size_t slotWords;
   size_t ring; // slices a slot holds (R); slices past it reuse positions
   size_t slicesTotal;
+  uint64_t idBase; // id of slice 0: 0, or with the shared ring where the last launch's ids ended
   uint64_t bankWords;
   uint64_t creditWords; // offset of the credit words in a bank
   uint32_t flag32;
@@ -112,14 +124,16 @@ struct DdaHierLL128Rs {
   int S, G, rank, inRank, upRank, pkg0, sumSlot0, lane, laneWord;
   bool flagLane;
   bool sendCredits; // phase B credits the pushes it read (role warps); else phase C covers both
+  bool shared; // one ring over the whole scratch, shared across launches, instead of one per launch in its bank
 
   __device__ __forceinline__ DdaHierLL128Rs(T* const* __restrict__ peerScratch_, T* recvbuff, const T* sendbuff,
                                             size_t shardBytes_, size_t srcStride_, int rank_, int scaleInRt,
                                             int nGroupsRt, uint32_t flag32_, size_t bankSize, size_t slicesTotal_,
-                                            bool sendCredits_, DdaKernelParams params_)
+                                            bool sendCredits_, const uint64_t* ringIds, DdaKernelParams params_)
     : peerScratch(peerScratch_), srcBytes(reinterpret_cast<const int8_t*>(sendbuff)),
       dstBytes(reinterpret_cast<int8_t*>(recvbuff)), shardBytes(shardBytes_), srcStride(srcStride_),
-      slicesTotal(slicesTotal_), flag32(flag32_), params(params_), rank(rank_), sendCredits(sendCredits_) {
+      slicesTotal(slicesTotal_), flag32(flag32_), params(params_), rank(rank_), sendCredits(sendCredits_),
+      shared(ringIds != nullptr) {
     S = ScaleIn ? ScaleIn : scaleInRt;
     G = NGroups ? NGroups : nGroupsRt;
     inRank = rank % S;
@@ -130,7 +144,9 @@ struct DdaHierLL128Rs {
     flagLane = ddaLL128IsFlagLane(lane);
     slotWords = ddaHierLL128RsSlotWords(bankSize, S, G);
     ring = slotWords / (size_t)kDdaLL128WireWordsPerSlice;
-    bankWords = (uint64_t)(flag32 & 1u) * (uint64_t)(bankSize / sizeof(uint64_t));
+    // The shared ring is the whole region below the id cells: no banks. Its ids were read before the epoch barrier.
+    bankWords = shared ? 0 : (uint64_t)(flag32 & 1u) * (uint64_t)(bankSize / sizeof(uint64_t));
+    idBase = shared ? ringIds[blockIdx.x] : 0;
     creditWords = (uint64_t)ddaHierLL128RsSlots(S, G) * (uint64_t)slotWords;
     // Slot of the partial sums, the last (G - 1) of a bank.
     sumSlot0 = (S - 1) * G;
@@ -138,9 +154,16 @@ struct DdaHierLL128Rs {
   }
 
   // Line flag of a slice: the epoch, and in the upper half the epoch plus the slice's generation, so a reader never
-  // takes a line an earlier generation left in the position. Generation 0 is the plain epoch flag.
+  // takes a line an earlier generation left in the position. Generation 0 is the plain epoch flag. On the shared ring
+  // the slice's id and its complement, unique to the use of the position and never the zero of fresh scratch.
   __device__ __forceinline__ uint64_t lineFlag(const DdaHierLL128Slice& sl) const {
+    if (shared) return ((uint64_t)(uint32_t)sl.id << 32) | (uint64_t)(uint32_t)~(uint32_t)sl.id;
     return ((uint64_t)(flag32 + sl.gen) << 32) | (uint64_t)flag32;
+  }
+
+  // Whether the slice's position held an earlier slice whose readers must credit it first.
+  __device__ __forceinline__ bool reuses(const DdaHierLL128Slice& sl) const {
+    return sl.gen != 0;
   }
 
   // Credit word c of ring position pos in rank r's bank.
@@ -148,8 +171,9 @@ struct DdaHierLL128Rs {
     return reinterpret_cast<uint64_t*>(peerScratch[r]) + bankWords + creditWords + (uint64_t)c * (uint64_t)ring + pos;
   }
 
-  // Wait until my credit words c(0) .. c(n - 1) of the slice's position carry this epoch and a count of at least its
-  // generation, i.e. the readers of the generation before are done. Lanes take a word each. False on abort.
+  // Wait until my credit words c(0) .. c(n - 1) of the slice's position say the readers of the slice before it there
+  // are done: this epoch and a count of at least its generation, or on the shared ring at least its id - R + 1. Lanes
+  // take a word each. False on abort.
   template <typename C>
   __device__ __forceinline__ bool waitCredits(const DdaHierLL128Slice& sl, int n, C c) const {
     for (int base = 0; base < n; base += kDdaLL128Warp) {
@@ -158,7 +182,8 @@ struct DdaHierLL128Rs {
       int spins = 0;
       while (true) {
         const uint64_t v = mineLane ? ddaLL128LoadWord(w) : 0;
-        const bool ok = !mineLane || ((uint32_t)(v >> 32) == flag32 && (uint32_t)v >= sl.gen);
+        const bool ok = !mineLane || (shared ? v >= sl.id - ring + 1
+                                             : (uint32_t)(v >> 32) == flag32 && (uint32_t)v >= sl.gen);
         if (__all(ok)) break;
         if (params.abortSpinTick(spins)) return false;
       }
@@ -166,13 +191,14 @@ struct DdaHierLL128Rs {
     return true;
   }
 
-  // Credit the writers of the slice's lines this phase read, unless no later generation reuses the position: lane k
-  // stores the count gen + 1 to writer k, credit word c(k) given by f(k) -> (rank, word).
+  // Credit the writers of the slice's lines this phase read, unless no later slice reuses the position (the shared
+  // ring's next launch always may): lane k stores gen + 1 with the epoch, or the slice's id + 1, to writer k, credit
+  // word c(k) given by f(k) -> (rank, word).
   template <typename F>
   __device__ __forceinline__ void giveCredits(size_t s, const DdaHierLL128Slice& sl, int n, F f) const {
-    if (s + ring >= slicesTotal) return;
+    if (!shared && s + ring >= slicesTotal) return;
     ddaHierLL128RsWaitLoads();
-    const uint64_t v = ((uint64_t)flag32 << 32) | (uint64_t)(sl.gen + 1);
+    const uint64_t v = shared ? sl.id + 1 : ((uint64_t)flag32 << 32) | (uint64_t)(sl.gen + 1);
     for (int k = lane; k < n; k += kDdaLL128Warp) {
       int r, c;
       f(k, r, c);
@@ -193,9 +219,9 @@ struct DdaHierLL128Rs {
   // the readers' credits of the one before: the finish (and, with role warps, the send) of every peer it pushes to.
   // False if the comm aborted while waiting.
   __device__ __forceinline__ bool push(size_t s) const {
-    const DdaHierLL128Slice sl(s, shardBytes, ring);
+    const DdaHierLL128Slice sl(s, shardBytes, ring, idBase);
     const uint64_t flag = lineFlag(sl);
-    if (sl.gen != 0) {
+    if (reuses(sl)) {
       const bool ok = sendCredits ? waitCredits(sl, 2 * (S - 1), [](int k) { return k; })
                                   : waitCredits(sl, S - 1, [](int k) { return 2 * k + 1; });
       if (!ok) return false;
@@ -233,9 +259,9 @@ struct DdaHierLL128Rs {
   // down. A later generation first waits for the G - 1 owners' finish credits (my words 2 * (S - 1) + q) of the one
   // before. False if the comm aborted while waiting.
   __device__ __forceinline__ bool send(size_t s) const {
-    const DdaHierLL128Slice sl(s, shardBytes, ring);
+    const DdaHierLL128Slice sl(s, shardBytes, ring, idBase);
     const uint64_t flag = lineFlag(sl);
-    if (sl.gen != 0) {
+    if (reuses(sl)) {
       const int c0 = 2 * (S - 1);
       if (!waitCredits(sl, G - 1, [c0](int k) { return c0 + k; })) return false;
     }
@@ -292,7 +318,7 @@ struct DdaHierLL128Rs {
   __device__ __forceinline__ bool finish(size_t s) const {
     constexpr int kPollBatch = kDdaLL128RsPollBatch<T>;
     const int nIn = S + G - 2;
-    const DdaHierLL128Slice sl(s, shardBytes, ring);
+    const DdaHierLL128Slice sl(s, shardBytes, ring, idBase);
     const uint64_t flag = lineFlag(sl);
     uint64_t acc[kDdaLL128WordsPerThread];
     ddaLL128LoadRegsBegin<int8_t>(acc, srcBytes + (size_t)rank * srcStride + sl.byte, sl.bytes, lane, flagLane);
@@ -356,7 +382,8 @@ __launch_bounds__(kDdaHierLL128RsMaxThreads) __global__ void ddaReduceScatterFab
   uint32_t* __restrict__ epochDev, // per-block LL epoch cells
   int epochLen, // number of cells in epochDev
   size_t slicesTotal, // slices per shard
-  size_t bankSize, // scratch bank size (from host)
+  size_t bankSize, // scratch bank size, or the shared ring's region (from host)
+  uint64_t* __restrict__ ringIds, // my scratch's slice-id cells for the ring shared across launches, else null
   DdaKernelParams params) {
 #if defined(__gfx1250__) || defined(__gfx1250_strict__)
   const int warp = __builtin_amdgcn_readfirstlane(threadIdx.x / kDdaLL128Warp);
@@ -364,9 +391,12 @@ __launch_bounds__(kDdaHierLL128RsMaxThreads) __global__ void ddaReduceScatterFab
   const int warp = threadIdx.x / kDdaLL128Warp;
 #endif
   const int nwarps = blockDim.x / kDdaLL128Warp;
-  const uint32_t flag32 = ddaGetLLEpochInc(epochDev, blockIdx.x, 1);
+  // The context reads this block's id cell before the epoch barrier, so no thread sets it before all have read it.
+  const uint32_t flag32 = ddaNextLLEpoch(epochDev, blockIdx.x, 1);
   const DdaHierLL128Rs<T, ScaleIn, NGroups> rs(peerScratch, recvbuff, sendbuff, shardBytes, srcStride, rank,
-                                               scaleInRt, nGroupsRt, flag32, bankSize, slicesTotal, false, params);
+                                               scaleInRt, nGroupsRt, flag32, bankSize, slicesTotal, false, ringIds,
+                                               params);
+  __syncthreads();
 
   const size_t gwarp = (size_t)blockIdx.x * (size_t)nwarps + (size_t)warp;
   const size_t wstride = (size_t)gridDim.x * (size_t)nwarps;
@@ -398,6 +428,7 @@ __launch_bounds__(kDdaHierLL128RsMaxThreads) __global__ void ddaReduceScatterFab
   ddaLL128WaitStores();
 
   ddaSetLLEpoch(epochDev, epochLen, blockIdx.x, gridDim.x, flag32);
+  if (ringIds != nullptr) ddaHierLL128RsSetIds(ringIds, epochLen, blockIdx.x, gridDim.x, rs.idBase + slicesTotal);
 }
 
 // The same three phases with each warp given one of them: warps [0, pushWarps) push, the next sendWarps send, the rest
@@ -410,16 +441,19 @@ template <typename T, int ScaleIn, int NGroups>
 __launch_bounds__(kDdaHierLL128RsMaxThreads) __global__ void ddaReduceScatterFabricHierLL128Roles(
   T* const* __restrict__ peerScratch, T* __restrict__ recvbuff, const T* __restrict__ sendbuff, size_t shardBytes,
   size_t srcStride, int rank, int scaleInRt, int nGroupsRt, uint32_t* __restrict__ epochDev, int epochLen,
-  size_t slicesTotal, size_t bankSize, DdaKernelParams params, int pushWarps, int sendWarps) {
+  size_t slicesTotal, size_t bankSize, uint64_t* __restrict__ ringIds, DdaKernelParams params, int pushWarps,
+  int sendWarps) {
 #if defined(__gfx1250__) || defined(__gfx1250_strict__)
   const int warp = __builtin_amdgcn_readfirstlane(threadIdx.x / kDdaLL128Warp);
 #else
   const int warp = threadIdx.x / kDdaLL128Warp;
 #endif
   const int nwarps = blockDim.x / kDdaLL128Warp;
-  const uint32_t flag32 = ddaGetLLEpochInc(epochDev, blockIdx.x, 1);
+  const uint32_t flag32 = ddaNextLLEpoch(epochDev, blockIdx.x, 1);
   const DdaHierLL128Rs<T, ScaleIn, NGroups> rs(peerScratch, recvbuff, sendbuff, shardBytes, srcStride, rank,
-                                               scaleInRt, nGroupsRt, flag32, bankSize, slicesTotal, true, params);
+                                               scaleInRt, nGroupsRt, flag32, bankSize, slicesTotal, true, ringIds,
+                                               params);
+  __syncthreads();
 
   const int role = warp < pushWarps ? 0 : warp < pushWarps + sendWarps ? 1 : 2;
   const int first = role == 0 ? 0 : role == 1 ? pushWarps : pushWarps + sendWarps;
@@ -441,6 +475,7 @@ __launch_bounds__(kDdaHierLL128RsMaxThreads) __global__ void ddaReduceScatterFab
   ddaLL128WaitStores();
 
   ddaSetLLEpoch(epochDev, epochLen, blockIdx.x, gridDim.x, flag32);
+  if (ringIds != nullptr) ddaHierLL128RsSetIds(ringIds, epochLen, blockIdx.x, gridDim.x, rs.idBase + slicesTotal);
 }
 
 } // namespace dda::common

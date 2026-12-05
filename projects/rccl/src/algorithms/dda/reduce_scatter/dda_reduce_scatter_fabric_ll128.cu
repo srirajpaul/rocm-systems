@@ -46,8 +46,9 @@ RCCL_PARAM(DdaRsHierLL128Roles, "DDA_RS_HIER_LL128_ROLES", 0);
 RCCL_PARAM(DdaRsHierLL128PushWarps, "DDA_RS_HIER_LL128_PUSH_WARPS", 0);
 RCCL_PARAM(DdaRsHierLL128SendWarps, "DDA_RS_HIER_LL128_SEND_WARPS", 0);
 // Hierarchical LL128 kernel: 1 runs a shard longer than a scratch slot in one launch, reusing the slot as a ring with
-// credits (pipe 2 and role warps; other pipes chunk). RING_WINDOW is the ring slices per warp the grid keeps, at
-// least 3 with pipe 2 (its deadlock bound) and 1 with role warps.
+// credits (pipe 2 and role warps; other pipes chunk); 2 makes that one ring over the whole scratch, no banks, its
+// slice ids running on across launches so the next launch reuses positions on the same credits. RING_WINDOW is the
+// ring slices per warp the grid keeps, at least 3 with pipe 2 (its deadlock bound) and 1 with role warps.
 RCCL_PARAM(DdaRsHierLL128Ring, "DDA_RS_HIER_LL128_RING", 0);
 RCCL_PARAM(DdaRsHierLL128RingWindow, "DDA_RS_HIER_LL128_RING_WINDOW", 3);
 
@@ -184,35 +185,6 @@ static ncclResult_t ncclReduceScatterDdaFabricLL128Typed(const void* sendbuff, v
   return ncclSuccess;
 }
 
-// Package size and count of the hierarchical kernel, and its shard slot; zeros where the comm isn't hierarchical.
-struct DdaHierLL128RsGeo {
-  int scaleIn = 0;
-  int nGroups = 0;
-  size_t slotWords = 0;
-};
-
-static DdaHierLL128RsGeo ddaHierLL128RsGeo(ncclComm* comm) {
-  DdaHierLL128RsGeo g;
-  if (!ncclSymkHierAvailable(comm)) return g;
-  const int nRanks = comm->nRanks;
-  const int scaleIn = computeHierScaleInSize(comm);
-  if (scaleIn < 2 || nRanks % scaleIn != 0 || nRanks / scaleIn < 2) return g;
-  g.scaleIn = scaleIn;
-  g.nGroups = nRanks / scaleIn;
-  g.slotWords = dda::common::ddaHierLL128RsSlotWords(ddaBankSize(comm->ddaScratchBytes), g.scaleIn, g.nGroups);
-  return g;
-}
-
-// Warp-per-slice grid, as the batched flat kernel's.
-static inline dim3 ddaHierLL128RsGrid(ncclComm* comm, size_t shardBytes, unsigned threads) {
-  const size_t slices = ddaLL128Slices(shardBytes);
-  const size_t slicesPerBlock = threads / (unsigned)kDdaLL128Warp;
-  size_t blocks = (slices + slicesPerBlock - 1) / slicesPerBlock;
-  blocks = std::min<size_t>(blocks, (size_t)std::max(comm->ddaFabricMaxBlocks, 1));
-  blocks = std::min<size_t>(blocks, (size_t)std::max(comm->ddaLLEpochLen, 1));
-  return dim3((unsigned)std::max<size_t>(blocks, 1));
-}
-
 // Pipe order the uniform kernel runs (DdaHierLL128RsPipe).
 static int ddaHierLL128RsPipe() {
   const int64_t p = rcclParamDdaRsHierLL128Pipe();
@@ -227,13 +199,58 @@ static bool ddaHierLL128RsRing() {
          (rcclParamDdaRsHierLL128Roles() || ddaHierLL128RsPipe() == dda::common::kDdaHierLL128RsPipeABC);
 }
 
+// Whether the ring is one over the whole scratch, shared across launches.
+static bool ddaHierLL128RsSharedRing() {
+  return ddaHierLL128RsRing() && rcclParamDdaRsHierLL128Ring() == 2;
+}
+
+// Package size and count of the hierarchical kernel, the scratch region its slots take (a bank, or the shared ring
+// below the slice-id cells at the top of the scratch) and its shard slot; zeros where the comm isn't hierarchical.
+struct DdaHierLL128RsGeo {
+  int scaleIn = 0;
+  int nGroups = 0;
+  bool shared = false;
+  size_t regionBytes = 0;
+  size_t idsOffset = 0; // byte offset of the shared ring's slice-id cells, one per epoch cell
+  size_t slotWords = 0;
+};
+
+static DdaHierLL128RsGeo ddaHierLL128RsGeo(ncclComm* comm) {
+  DdaHierLL128RsGeo g;
+  if (!ncclSymkHierAvailable(comm)) return g;
+  const int nRanks = comm->nRanks;
+  const int scaleIn = computeHierScaleInSize(comm);
+  if (scaleIn < 2 || nRanks % scaleIn != 0 || nRanks / scaleIn < 2) return g;
+  g.scaleIn = scaleIn;
+  g.nGroups = nRanks / scaleIn;
+  g.shared = ddaHierLL128RsSharedRing();
+  const size_t idsBytes = sizeof(uint64_t) * (size_t)std::max(comm->ddaLLEpochLen, 1);
+  if (g.shared && comm->ddaScratchBytes < idsBytes) return DdaHierLL128RsGeo{};
+  g.idsOffset = g.shared ? (comm->ddaScratchBytes - idsBytes) / 128 * 128 : 0;
+  g.regionBytes = g.shared ? g.idsOffset : ddaBankSize(comm->ddaScratchBytes);
+  g.slotWords = dda::common::ddaHierLL128RsSlotWords(g.regionBytes, g.scaleIn, g.nGroups);
+  return g;
+}
+
+// Warp-per-slice grid, as the batched flat kernel's.
+static inline dim3 ddaHierLL128RsGrid(ncclComm* comm, size_t shardBytes, unsigned threads) {
+  const size_t slices = ddaLL128Slices(shardBytes);
+  const size_t slicesPerBlock = threads / (unsigned)kDdaLL128Warp;
+  size_t blocks = (slices + slicesPerBlock - 1) / slicesPerBlock;
+  blocks = std::min<size_t>(blocks, (size_t)std::max(comm->ddaFabricMaxBlocks, 1));
+  blocks = std::min<size_t>(blocks, (size_t)std::max(comm->ddaLLEpochLen, 1));
+  return dim3((unsigned)std::max<size_t>(blocks, 1));
+}
+
 template <typename T>
 static ncclResult_t ncclReduceScatterDdaFabricHierLL128Typed(const void* sendbuff, void* recvbuff, size_t recvcount,
                                                              ncclComm* comm, cudaStream_t stream) {
   const DdaHierLL128RsGeo g = ddaHierLL128RsGeo(comm);
   if (g.scaleIn == 0) return ncclInvalidArgument;
   const size_t shardBytes = recvcount * sizeof(T);
-  const size_t bankSize = ddaBankSize(comm->ddaScratchBytes);
+  const size_t bankSize = g.regionBytes;
+  uint64_t* const ringIds =
+    g.shared ? reinterpret_cast<uint64_t*>(static_cast<char*>(comm->ddaScratch) + g.idsOffset) : nullptr;
   const unsigned threads = ddaLL128RSThreads(comm);
   // A shard larger than a slot runs as nChunks launches on equal 16-byte-aligned parts of every shard.
   const size_t slotBytes = dda::common::ddaLL128SlotPayloadBytes(g.slotWords) / 16 * 16;
@@ -258,9 +275,10 @@ static ncclResult_t ncclReduceScatterDdaFabricHierLL128Typed(const void* sendbuf
 
   INFO(NCCL_COLL,
        "DDA fabric ReduceScatter hierarchical LL128: nRanks=%d scaleIn=%d groups=%d shardBytes=%zu chunks=%zu "
-       "chunkBytes=%zu block=%u slotWords=%zu bankSize=%zu pipe=%d ring=%zu gens=%zu window=%ld maxBlocks=%zu",
+       "chunkBytes=%zu block=%u slotWords=%zu bankSize=%zu pipe=%d ring=%zu%s gens=%zu window=%ld maxBlocks=%zu",
        comm->nRanks, g.scaleIn, g.nGroups, shardBytes, nChunks, chunkBytes, threads, g.slotWords, bankSize, pipe,
-       ringSlices, ring ? (ddaLL128Slices(shardBytes) + ringSlices - 1) / ringSlices : 1, (long)window,
+       ringSlices, g.shared ? " shared" : "", ring ? (ddaLL128Slices(shardBytes) + ringSlices - 1) / ringSlices : 1,
+       (long)window,
        ring ? maxBlocks : 0);
 
   const dda::common::DdaKernelParams params{comm->abortFlagDev};
@@ -290,7 +308,7 @@ static ncclResult_t ncclReduceScatterDdaFabricHierLL128Typed(const void* sendbuf
                               /*startEvent=*/nullptr, off + len == shardBytes ? stopEvent : nullptr, /*flags=*/0,
                               peers, reinterpret_cast<T*>(static_cast<char*>(recvbuff) + off),
                               reinterpret_cast<const T*>(static_cast<const char*>(sendbuff) + off), len, shardBytes,
-                              comm->rank, g.scaleIn, g.nGroups, epochDev, epochLen, slices, bankSize, params, pushW,
+                              comm->rank, g.scaleIn, g.nGroups, epochDev, epochLen, slices, bankSize, ringIds, params, pushW,
                               sendW);
       }
     };
@@ -320,7 +338,7 @@ static ncclResult_t ncclReduceScatterDdaFabricHierLL128Typed(const void* sendbuf
                             reinterpret_cast<T*>(static_cast<char*>(recvbuff) + off),
                             reinterpret_cast<const T*>(static_cast<const char*>(sendbuff) + off), len, shardBytes,
                             comm->rank, g.scaleIn, g.nGroups, epochDev, epochLen, ddaLL128Slices(len), bankSize,
-                            params);
+                            ringIds, params);
     }
   };
   // <2, 4>, <2, 8>, <2, 16> and <2, 32>: 8, 16, 32 and 64 ranks on DPX cards, unrolled; <0, 0>: runtime fallback.
