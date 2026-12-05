@@ -45,6 +45,11 @@ RCCL_PARAM(DdaRsHierLL128Chunk, "DDA_RS_HIER_LL128_CHUNK", 0);
 RCCL_PARAM(DdaRsHierLL128Roles, "DDA_RS_HIER_LL128_ROLES", 0);
 RCCL_PARAM(DdaRsHierLL128PushWarps, "DDA_RS_HIER_LL128_PUSH_WARPS", 0);
 RCCL_PARAM(DdaRsHierLL128SendWarps, "DDA_RS_HIER_LL128_SEND_WARPS", 0);
+// Hierarchical LL128 kernel: 1 runs a shard longer than a scratch slot in one launch, reusing the slot as a ring with
+// credits (pipe 2 and role warps; other pipes chunk). RING_WINDOW is the ring slices per warp the grid keeps, at
+// least 3 with pipe 2 (its deadlock bound) and 1 with role warps.
+RCCL_PARAM(DdaRsHierLL128Ring, "DDA_RS_HIER_LL128_RING", 0);
+RCCL_PARAM(DdaRsHierLL128RingWindow, "DDA_RS_HIER_LL128_RING_WINDOW", 3);
 
 namespace {
 
@@ -208,6 +213,20 @@ static inline dim3 ddaHierLL128RsGrid(ncclComm* comm, size_t shardBytes, unsigne
   return dim3((unsigned)std::max<size_t>(blocks, 1));
 }
 
+// Pipe order the uniform kernel runs (DdaHierLL128RsPipe).
+static int ddaHierLL128RsPipe() {
+  const int64_t p = rcclParamDdaRsHierLL128Pipe();
+  return p == dda::common::kDdaHierLL128RsPipeAB || p == dda::common::kDdaHierLL128RsPipeABC ?
+           (int)p :
+           dda::common::kDdaHierLL128RsPhased;
+}
+
+// Whether a shard longer than a slot may run as one launch on the slot ring: pipe 2 or role warps.
+static bool ddaHierLL128RsRing() {
+  return rcclParamDdaRsHierLL128Ring() &&
+         (rcclParamDdaRsHierLL128Roles() || ddaHierLL128RsPipe() == dda::common::kDdaHierLL128RsPipeABC);
+}
+
 template <typename T>
 static ncclResult_t ncclReduceScatterDdaFabricHierLL128Typed(const void* sendbuff, void* recvbuff, size_t recvcount,
                                                              ncclComm* comm, cudaStream_t stream) {
@@ -219,28 +238,35 @@ static ncclResult_t ncclReduceScatterDdaFabricHierLL128Typed(const void* sendbuf
   // A shard larger than a slot runs as nChunks launches on equal 16-byte-aligned parts of every shard.
   const size_t slotBytes = dda::common::ddaLL128SlotPayloadBytes(g.slotWords) / 16 * 16;
   if (slotBytes == 0) return ncclInvalidArgument;
-  const size_t nChunks = (shardBytes + slotBytes - 1) / slotBytes;
-  const size_t chunkBytes = ((shardBytes + nChunks - 1) / nChunks + 15) / 16 * 16;
+  // On the slot ring a longer shard runs in one launch, on a grid of at most ring / (window x warps) blocks; if not
+  // one block fits, it chunks.
+  const size_t ringSlices = g.slotWords / (size_t)kDdaLL128WireWordsPerSlice;
+  const int roles = rcclParamDdaRsHierLL128Roles() ? 1 : 0;
+  const int64_t window = std::max<int64_t>(rcclParamDdaRsHierLL128RingWindow(), roles ? 1 : 3);
+  const size_t ringBlocks = ringSlices / ((size_t)window * (size_t)(threads / (unsigned)kDdaLL128Warp));
+  const bool ring = shardBytes > slotBytes && ddaHierLL128RsRing() && ringBlocks >= 1;
+  const size_t nChunks = ring ? 1 : (shardBytes + slotBytes - 1) / slotBytes;
+  const size_t chunkBytes = ring ? shardBytes : ((shardBytes + nChunks - 1) / nChunks + 15) / 16 * 16;
+  const size_t maxBlocks = ring ? ringBlocks : SIZE_MAX;
 
   T** peers = reinterpret_cast<T**>(comm->ddaPeerPtrsDev);
   // The epoch every other LL/LL128 tier uses, so no tier accepts a line another left.
   uint32_t* epochDev = comm->ddaLLEpochDev;
   const int epochLen = comm->ddaLLEpochLen;
 
-  const int64_t pipeParam = rcclParamDdaRsHierLL128Pipe();
-  const int pipe = pipeParam == dda::common::kDdaHierLL128RsPipeAB || pipeParam == dda::common::kDdaHierLL128RsPipeABC ?
-                     (int)pipeParam :
-                     dda::common::kDdaHierLL128RsPhased;
+  const int pipe = ddaHierLL128RsPipe();
 
   INFO(NCCL_COLL,
        "DDA fabric ReduceScatter hierarchical LL128: nRanks=%d scaleIn=%d groups=%d shardBytes=%zu chunks=%zu "
-       "chunkBytes=%zu block=%u slotWords=%zu bankSize=%zu pipe=%d",
-       comm->nRanks, g.scaleIn, g.nGroups, shardBytes, nChunks, chunkBytes, threads, g.slotWords, bankSize, pipe);
+       "chunkBytes=%zu block=%u slotWords=%zu bankSize=%zu pipe=%d ring=%zu gens=%zu window=%ld maxBlocks=%zu",
+       comm->nRanks, g.scaleIn, g.nGroups, shardBytes, nChunks, chunkBytes, threads, g.slotWords, bankSize, pipe,
+       ringSlices, ring ? (ddaLL128Slices(shardBytes) + ringSlices - 1) / ringSlices : 1, (long)window,
+       ring ? maxBlocks : 0);
 
   const dda::common::DdaKernelParams params{comm->abortFlagDev};
   const hipEvent_t stopEvent = rcclTakeAddonStopEvent(comm);
 
-  if (rcclParamDdaRsHierLL128Roles()) {
+  if (roles) {
     // Each role gets at least a warp; the scarcest one has about a slice per warp at the largest grid.
     const int nw = (int)(threads / kDdaLL128Warp);
     if (nw < 3) return ncclInvalidArgument;
@@ -259,6 +285,7 @@ static ncclResult_t ncclReduceScatterDdaFabricHierLL128Typed(const void* sendbuf
         size_t blocks = (slices + minW - 1) / minW;
         blocks = std::min<size_t>(blocks, (size_t)std::max(comm->ddaFabricMaxBlocks, 1));
         blocks = std::min<size_t>(blocks, (size_t)std::max(comm->ddaLLEpochLen, 1));
+        blocks = std::min(blocks, maxBlocks);
         hipExtLaunchKernelGGL(kernel, dim3((unsigned)std::max<size_t>(blocks, 1)), dim3(threads), 0, stream,
                               /*startEvent=*/nullptr, off + len == shardBytes ? stopEvent : nullptr, /*flags=*/0,
                               peers, reinterpret_cast<T*>(static_cast<char*>(recvbuff) + off),
@@ -287,7 +314,8 @@ static ncclResult_t ncclReduceScatterDdaFabricHierLL128Typed(const void* sendbuf
     for (size_t off = 0; off < shardBytes; off += chunkBytes) {
       const size_t len = std::min(chunkBytes, shardBytes - off);
       const bool last = off + len == shardBytes;
-      hipExtLaunchKernelGGL(kernel, ddaHierLL128RsGrid(comm, len, threads), dim3(threads), 0, stream,
+      const dim3 grid((unsigned)std::min<size_t>(ddaHierLL128RsGrid(comm, len, threads).x, maxBlocks));
+      hipExtLaunchKernelGGL(kernel, grid, dim3(threads), 0, stream,
                             /*startEvent=*/nullptr, last ? stopEvent : nullptr, /*flags=*/0, peers,
                             reinterpret_cast<T*>(static_cast<char*>(recvbuff) + off),
                             reinterpret_cast<const T*>(static_cast<const char*>(sendbuff) + off), len, shardBytes,
@@ -331,8 +359,8 @@ size_t ncclReduceScatterDdaFabricHierLL128MaxBytes(ncclComm* comm) {
   }
   const DdaHierLL128RsGeo g = ddaHierLL128RsGeo(comm);
   if (g.scaleIn == 0) return 0;
-  // Whole message: nRanks shards, each fitting a slot, unless chunked launches may split them.
-  const size_t cap = rcclParamDdaRsHierLL128Chunk() ?
+  // Whole message: nRanks shards, each fitting a slot, unless chunked launches or the slot ring may split them.
+  const size_t cap = rcclParamDdaRsHierLL128Chunk() || ddaHierLL128RsRing() ?
                        SIZE_MAX :
                        dda::common::ddaLL128SlotPayloadBytes(g.slotWords) * (size_t)comm->nRanks;
   const int64_t user = rcclParamDdaRsHierLL128MaxBytes();

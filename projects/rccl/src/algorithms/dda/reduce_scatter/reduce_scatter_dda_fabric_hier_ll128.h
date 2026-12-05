@@ -21,6 +21,10 @@
  * Every remote access is a push and every wait polls local scratch. A never
  * waits, B waits on package peers' A, C on package peers' A and remote B, so
  * with every block resident there is no wait cycle.
+ * A shard longer than a scratch slot runs in one launch by reusing the slot
+ * as a ring of slices: the readers of a slice credit its writers (an 8B
+ * store into the writer's scratch), and a writer reusing the position polls
+ * those credits locally first.
  *
  * See LICENSE.txt for license information.
  ************************************************************************/
@@ -42,23 +46,44 @@ __host__ __device__ constexpr int ddaHierLL128RsSlots(int scaleIn, int nGroups) 
   return (scaleIn - 1) * nGroups + nGroups - 1;
 }
 
-// Words of one shard slot, a whole number of slices.
-constexpr size_t ddaHierLL128RsSlotWords(size_t bankSize, int scaleIn, int nGroups) {
-  return ddaLLSlotPkts(bankSize, sizeof(uint64_t) * (size_t)ddaHierLL128RsSlots(scaleIn, nGroups),
-                       (size_t)kDdaLL128WireWordsPerSlice);
+// Credit words per ring position: per other rank of the package a send and a finish credit (its phase A lines), then
+// one per other package (its phase B partial sums).
+__host__ __device__ constexpr int ddaHierLL128RsCredits(int scaleIn, int nGroups) {
+  return 2 * (scaleIn - 1) + nGroups - 1;
 }
 
-// Payload bytes and wire offset of slice s of a shard.
+// Words of one shard slot, a whole number of slices: the ring positions R a bank holds once each position's credit
+// words, which follow the slots, are set aside.
+constexpr size_t ddaHierLL128RsSlotWords(size_t bankSize, int scaleIn, int nGroups) {
+  const size_t perPos = (size_t)ddaHierLL128RsSlots(scaleIn, nGroups) * (size_t)kDdaLL128WireWordsPerSlice +
+                        (size_t)ddaHierLL128RsCredits(scaleIn, nGroups);
+  return bankSize / sizeof(uint64_t) / perPos * (size_t)kDdaLL128WireWordsPerSlice;
+}
+
+// Payload bytes of slice s of a shard, and its place in the slot ring: slice s takes position s % R in generation
+// s / R, so a shard longer than a slot reuses positions once their readers have credited them.
 struct DdaHierLL128Slice {
   size_t byte;
   size_t wire;
+  size_t pos;
+  uint32_t gen;
   int bytes;
-  __device__ __forceinline__ DdaHierLL128Slice(size_t s, size_t shardBytes)
-    : byte(s * (size_t)kDdaLL128DataBytesPerSlice), wire(s * (size_t)kDdaLL128WireWordsPerSlice) {
+  __device__ __forceinline__ DdaHierLL128Slice(size_t s, size_t shardBytes, size_t ring)
+    : byte(s * (size_t)kDdaLL128DataBytesPerSlice), pos(s % ring), gen((uint32_t)(s / ring)) {
+    wire = pos * (size_t)kDdaLL128WireWordsPerSlice;
     const size_t rem = shardBytes - byte;
     bytes = rem < (size_t)kDdaLL128DataBytesPerSlice ? (int)rem : kDdaLL128DataBytesPerSlice;
   }
 };
+
+// Wait for the loads before a credit store, which releases the lines they read.
+__device__ __forceinline__ void ddaHierLL128RsWaitLoads() {
+#if defined(__gfx1250__) || defined(__gfx1250_strict__)
+  asm volatile("s_wait_loadcnt 0x0" ::: "memory");
+#else
+  __builtin_amdgcn_s_waitcnt(0);
+#endif
+}
 
 // How each warp orders its slices' phases.
 enum DdaHierLL128RsPipe : int {
@@ -78,18 +103,23 @@ struct DdaHierLL128Rs {
   size_t shardBytes; // bytes of each shard this launch reduces
   size_t srcStride; // bytes between consecutive shards in sendbuff
   size_t slotWords;
+  size_t ring; // slices a slot holds (R); slices past it reuse positions
+  size_t slicesTotal;
   uint64_t bankWords;
-  uint64_t flag;
+  uint64_t creditWords; // offset of the credit words in a bank
+  uint32_t flag32;
   DdaKernelParams params;
   int S, G, rank, inRank, upRank, pkg0, sumSlot0, lane, laneWord;
   bool flagLane;
+  bool sendCredits; // phase B credits the pushes it read (role warps); else phase C covers both
 
   __device__ __forceinline__ DdaHierLL128Rs(T* const* __restrict__ peerScratch_, T* recvbuff, const T* sendbuff,
                                             size_t shardBytes_, size_t srcStride_, int rank_, int scaleInRt,
-                                            int nGroupsRt, uint32_t flag32, size_t bankSize, DdaKernelParams params_)
+                                            int nGroupsRt, uint32_t flag32_, size_t bankSize, size_t slicesTotal_,
+                                            bool sendCredits_, DdaKernelParams params_)
     : peerScratch(peerScratch_), srcBytes(reinterpret_cast<const int8_t*>(sendbuff)),
       dstBytes(reinterpret_cast<int8_t*>(recvbuff)), shardBytes(shardBytes_), srcStride(srcStride_),
-      params(params_), rank(rank_) {
+      slicesTotal(slicesTotal_), flag32(flag32_), params(params_), rank(rank_), sendCredits(sendCredits_) {
     S = ScaleIn ? ScaleIn : scaleInRt;
     G = NGroups ? NGroups : nGroupsRt;
     inRank = rank % S;
@@ -98,18 +128,78 @@ struct DdaHierLL128Rs {
     lane = threadIdx.x % kDdaLL128Warp;
     laneWord = 2 * lane;
     flagLane = ddaLL128IsFlagLane(lane);
-    flag = ((uint64_t)flag32 << 32) | (uint64_t)flag32;
     slotWords = ddaHierLL128RsSlotWords(bankSize, S, G);
+    ring = slotWords / (size_t)kDdaLL128WireWordsPerSlice;
     bankWords = (uint64_t)(flag32 & 1u) * (uint64_t)(bankSize / sizeof(uint64_t));
+    creditWords = (uint64_t)ddaHierLL128RsSlots(S, G) * (uint64_t)slotWords;
     // Slot of the partial sums, the last (G - 1) of a bank.
     sumSlot0 = (S - 1) * G;
     mine = reinterpret_cast<const uint64_t*>(peerScratch[rank]) + bankWords;
   }
 
+  // Line flag of a slice: the epoch, and in the upper half the epoch plus the slice's generation, so a reader never
+  // takes a line an earlier generation left in the position. Generation 0 is the plain epoch flag.
+  __device__ __forceinline__ uint64_t lineFlag(const DdaHierLL128Slice& sl) const {
+    return ((uint64_t)(flag32 + sl.gen) << 32) | (uint64_t)flag32;
+  }
+
+  // Credit word c of ring position pos in rank r's bank.
+  __device__ __forceinline__ uint64_t* credit(int r, int c, size_t pos) const {
+    return reinterpret_cast<uint64_t*>(peerScratch[r]) + bankWords + creditWords + (uint64_t)c * (uint64_t)ring + pos;
+  }
+
+  // Wait until my credit words c(0) .. c(n - 1) of the slice's position carry this epoch and a count of at least its
+  // generation, i.e. the readers of the generation before are done. Lanes take a word each. False on abort.
+  template <typename C>
+  __device__ __forceinline__ bool waitCredits(const DdaHierLL128Slice& sl, int n, C c) const {
+    for (int base = 0; base < n; base += kDdaLL128Warp) {
+      const bool mineLane = base + lane < n;
+      const uint64_t* const w = credit(rank, mineLane ? c(base + lane) : 0, sl.pos);
+      int spins = 0;
+      while (true) {
+        const uint64_t v = mineLane ? ddaLL128LoadWord(w) : 0;
+        const bool ok = !mineLane || ((uint32_t)(v >> 32) == flag32 && (uint32_t)v >= sl.gen);
+        if (__all(ok)) break;
+        if (params.abortSpinTick(spins)) return false;
+      }
+    }
+    return true;
+  }
+
+  // Credit the writers of the slice's lines this phase read, unless no later generation reuses the position: lane k
+  // stores the count gen + 1 to writer k, credit word c(k) given by f(k) -> (rank, word).
+  template <typename F>
+  __device__ __forceinline__ void giveCredits(size_t s, const DdaHierLL128Slice& sl, int n, F f) const {
+    if (s + ring >= slicesTotal) return;
+    ddaHierLL128RsWaitLoads();
+    const uint64_t v = ((uint64_t)flag32 << 32) | (uint64_t)(sl.gen + 1);
+    for (int k = lane; k < n; k += kDdaLL128Warp) {
+      int r, c;
+      f(k, r, c);
+      ddaLL128StoreWord(credit(r, c, sl.pos), v);
+    }
+  }
+
+  // My package peer j places up wrote my area-1 slots (j - 1) * G + package as its push i = S - j, whose credits are
+  // its words 2 * (i - 1) (send) and 2 * (i - 1) + 1 (finish).
+  __device__ __forceinline__ void pushWriter(int j, int kind, int& r, int& c) const {
+    const int in = inRank + j < S ? inRank + j : inRank + j - S;
+    r = pkg0 + in;
+    c = 2 * (S - j - 1) + kind;
+  }
+
   // Phase A: for each other rank of my package, i places up, the G shards of ranks with its place in their package.
-  // I am its copy S - i, so my pushes take its slots (S - i - 1) * G + package.
-  __device__ __forceinline__ void push(size_t s) const {
-    const DdaHierLL128Slice sl(s, shardBytes);
+  // I am its copy S - i, so my pushes take its slots (S - i - 1) * G + package. A later generation first waits for
+  // the readers' credits of the one before: the finish (and, with role warps, the send) of every peer it pushes to.
+  // False if the comm aborted while waiting.
+  __device__ __forceinline__ bool push(size_t s) const {
+    const DdaHierLL128Slice sl(s, shardBytes, ring);
+    const uint64_t flag = lineFlag(sl);
+    if (sl.gen != 0) {
+      const bool ok = sendCredits ? waitCredits(sl, 2 * (S - 1), [](int k) { return k; })
+                                  : waitCredits(sl, S - 1, [](int k) { return 2 * k + 1; });
+      if (!ok) return false;
+    }
     for (int i = 1; i < S; ++i) {
       const int peerIn = inRank + i < S ? inRank + i : inRank + i - S;
       uint64_t* const area = wave::uniform(reinterpret_cast<uint64_t*>(peerScratch[pkg0 + peerIn]) + bankWords +
@@ -135,13 +225,20 @@ struct DdaHierLL128Rs {
         }
       }
     }
+    return true;
   }
 
   // Phase B: package q places up owns, at my place, shard w. Sum my copy of w with my package peers' (their pushes
   // into my slots (j - 1) * G + package) and push that into w's partial-sum slot q, where it is the sum from q places
-  // down. False if the comm aborted while waiting.
+  // down. A later generation first waits for the G - 1 owners' finish credits (my words 2 * (S - 1) + q) of the one
+  // before. False if the comm aborted while waiting.
   __device__ __forceinline__ bool send(size_t s) const {
-    const DdaHierLL128Slice sl(s, shardBytes);
+    const DdaHierLL128Slice sl(s, shardBytes, ring);
+    const uint64_t flag = lineFlag(sl);
+    if (sl.gen != 0) {
+      const int c0 = 2 * (S - 1);
+      if (!waitCredits(sl, G - 1, [c0](int k) { return c0 + k; })) return false;
+    }
     for (int base = 0; base < G - 1; base += kDdaHierLL128RsBatch) {
       uint64_t acc[kDdaHierLL128RsBatch][kDdaLL128WordsPerThread];
       int pkg[kDdaHierLL128RsBatch];
@@ -183,15 +280,20 @@ struct DdaHierLL128Rs {
         }
       }
     }
+    if (sendCredits) {
+      giveCredits(s, sl, S - 1, [this](int k, int& r, int& c) { pushWriter(k + 1, 0, r, c); });
+    }
     return true;
   }
 
   // Phase C: my shard, my package peers' copies of it (slots (j - 1) * G + upRank) and the G - 1 partial sums,
-  // folded in that order, in poll batches. False if the comm aborted while waiting.
+  // folded in that order, in poll batches. Then it credits the pushes and partial sums it read. False if the comm
+  // aborted while waiting.
   __device__ __forceinline__ bool finish(size_t s) const {
     constexpr int kPollBatch = kDdaLL128RsPollBatch<T>;
     const int nIn = S + G - 2;
-    const DdaHierLL128Slice sl(s, shardBytes);
+    const DdaHierLL128Slice sl(s, shardBytes, ring);
+    const uint64_t flag = lineFlag(sl);
     uint64_t acc[kDdaLL128WordsPerThread];
     ddaLL128LoadRegsBegin<int8_t>(acc, srcBytes + (size_t)rank * srcStride + sl.byte, sl.bytes, lane, flagLane);
     for (int base = 0; base < nIn; base += kPollBatch) {
@@ -219,6 +321,19 @@ struct DdaHierLL128Rs {
       }
     }
     ddaLL128StoreRegs<int8_t>(dstBytes + sl.byte, acc, sl.bytes, lane, flagLane);
+    // Entry e < S - 1 is package peer e + 1's push; entry S - 1 + q the partial sum from q packages down, written by
+    // that package's rank at my place into its word 2 * (S - 1) + q.
+    giveCredits(s, sl, S + G - 2, [this](int k, int& r, int& c) {
+      if (k < S - 1) {
+        pushWriter(k + 1, 1, r, c);
+      } else {
+        const int q = k - (S - 1);
+        int up = upRank - 1 - q;
+        if (up < 0) up += G;
+        r = up * S + inRank;
+        c = 2 * (S - 1) + q;
+      }
+    });
     return true;
   }
 };
@@ -227,6 +342,9 @@ struct DdaHierLL128Rs {
 // (DdaHierLL128RsPipe). Pipelining lets a warp's in-card pushes (A) overlap its cross-card ones (B): A never waits, B
 // waits only on the package peer's A of the same slice, issued an iteration earlier, and C on that and the other
 // packages' B of the slice, so every wait is on an operation issued earlier and no order here forms a cycle.
+// A shard longer than a slot reuses slot positions (DdaHierLL128Slice): A of slice s + R waits for the package peer's
+// C of slice s, issued an iteration after s, so pipe ABC needs R >= 3 * wstride (the launcher sizes the grid so) and
+// the other orders, which finish only after every send, run on one generation.
 template <typename T, int ScaleIn, int NGroups, int Pipe = kDdaHierLL128RsPhased>
 __launch_bounds__(kDdaHierLL128RsMaxThreads) __global__ void ddaReduceScatterFabricHierLL128(
   T* const* __restrict__ peerScratch, // ddaPeerPtrsDev: scratch bases
@@ -248,23 +366,23 @@ __launch_bounds__(kDdaHierLL128RsMaxThreads) __global__ void ddaReduceScatterFab
   const int nwarps = blockDim.x / kDdaLL128Warp;
   const uint32_t flag32 = ddaGetLLEpochInc(epochDev, blockIdx.x, 1);
   const DdaHierLL128Rs<T, ScaleIn, NGroups> rs(peerScratch, recvbuff, sendbuff, shardBytes, srcStride, rank,
-                                               scaleInRt, nGroupsRt, flag32, bankSize, params);
+                                               scaleInRt, nGroupsRt, flag32, bankSize, slicesTotal, false, params);
 
   const size_t gwarp = (size_t)blockIdx.x * (size_t)nwarps + (size_t)warp;
   const size_t wstride = (size_t)gridDim.x * (size_t)nwarps;
 
   if constexpr (Pipe == kDdaHierLL128RsPhased) {
-    for (size_t s = gwarp; s < slicesTotal; s += wstride) rs.push(s);
     bool ok = true;
+    for (size_t s = gwarp; s < slicesTotal && ok; s += wstride) ok = rs.push(s);
     for (size_t s = gwarp; s < slicesTotal && ok; s += wstride) ok = rs.send(s);
     for (size_t s = gwarp; s < slicesTotal && ok; s += wstride) ok = rs.finish(s);
   } else {
     bool ok = true;
-    if (gwarp < slicesTotal) rs.push(gwarp);
+    if (gwarp < slicesTotal) ok = rs.push(gwarp);
     size_t prev = slicesTotal; // the slice before s, still to finish (pipe ABC)
     for (size_t s = gwarp; s < slicesTotal && ok; s += wstride) {
-      if (s + wstride < slicesTotal) rs.push(s + wstride);
-      ok = rs.send(s);
+      if (s + wstride < slicesTotal) ok = rs.push(s + wstride);
+      ok = ok && rs.send(s);
       if constexpr (Pipe == kDdaHierLL128RsPipeABC) {
         if (ok && prev < slicesTotal) ok = rs.finish(prev);
         prev = s;
@@ -286,7 +404,8 @@ __launch_bounds__(kDdaHierLL128RsMaxThreads) __global__ void ddaReduceScatterFab
 // finish. Each role sweeps all the slices with a grid-wide index of its own, so its in-card pushes, cross-card sends
 // and finishes run at once with no sync inside the block; they couple only through the lines. Pushers never wait,
 // senders wait on the package peers' pushers and finishers on those and the other packages' senders, so with every
-// block resident no role waits on itself.
+// block resident no role waits on itself. Reused slot positions add waits only on readers of earlier slices, and
+// every warp takes its slices in increasing order, so any ring length is free of cycles.
 template <typename T, int ScaleIn, int NGroups>
 __launch_bounds__(kDdaHierLL128RsMaxThreads) __global__ void ddaReduceScatterFabricHierLL128Roles(
   T* const* __restrict__ peerScratch, T* __restrict__ recvbuff, const T* __restrict__ sendbuff, size_t shardBytes,
@@ -300,7 +419,7 @@ __launch_bounds__(kDdaHierLL128RsMaxThreads) __global__ void ddaReduceScatterFab
   const int nwarps = blockDim.x / kDdaLL128Warp;
   const uint32_t flag32 = ddaGetLLEpochInc(epochDev, blockIdx.x, 1);
   const DdaHierLL128Rs<T, ScaleIn, NGroups> rs(peerScratch, recvbuff, sendbuff, shardBytes, srcStride, rank,
-                                               scaleInRt, nGroupsRt, flag32, bankSize, params);
+                                               scaleInRt, nGroupsRt, flag32, bankSize, slicesTotal, true, params);
 
   const int role = warp < pushWarps ? 0 : warp < pushWarps + sendWarps ? 1 : 2;
   const int first = role == 0 ? 0 : role == 1 ? pushWarps : pushWarps + sendWarps;
@@ -309,7 +428,8 @@ __launch_bounds__(kDdaHierLL128RsMaxThreads) __global__ void ddaReduceScatterFab
   const size_t stride = (size_t)gridDim.x * (size_t)roleWarps;
 
   if (role == 0) {
-    for (size_t s = idx; s < slicesTotal; s += stride) rs.push(s);
+    bool ok = true;
+    for (size_t s = idx; s < slicesTotal && ok; s += stride) ok = rs.push(s);
   } else if (role == 1) {
     bool ok = true;
     for (size_t s = idx; s < slicesTotal && ok; s += stride) ok = rs.send(s);
