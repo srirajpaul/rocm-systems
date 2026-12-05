@@ -75,7 +75,8 @@ struct DdaHierLL128Rs {
   const int8_t* srcBytes;
   int8_t* dstBytes;
   const uint64_t* mine; // my scratch, this launch's bank
-  size_t shardBytes;
+  size_t shardBytes; // bytes of each shard this launch reduces
+  size_t srcStride; // bytes between consecutive shards in sendbuff
   size_t slotWords;
   uint64_t bankWords;
   uint64_t flag;
@@ -84,10 +85,11 @@ struct DdaHierLL128Rs {
   bool flagLane;
 
   __device__ __forceinline__ DdaHierLL128Rs(T* const* __restrict__ peerScratch_, T* recvbuff, const T* sendbuff,
-                                            size_t shardBytes_, int rank_, int scaleInRt, int nGroupsRt,
-                                            uint32_t flag32, size_t bankSize, DdaKernelParams params_)
+                                            size_t shardBytes_, size_t srcStride_, int rank_, int scaleInRt,
+                                            int nGroupsRt, uint32_t flag32, size_t bankSize, DdaKernelParams params_)
     : peerScratch(peerScratch_), srcBytes(reinterpret_cast<const int8_t*>(sendbuff)),
-      dstBytes(reinterpret_cast<int8_t*>(recvbuff)), shardBytes(shardBytes_), params(params_), rank(rank_) {
+      dstBytes(reinterpret_cast<int8_t*>(recvbuff)), shardBytes(shardBytes_), srcStride(srcStride_),
+      params(params_), rank(rank_) {
     S = ScaleIn ? ScaleIn : scaleInRt;
     G = NGroups ? NGroups : nGroupsRt;
     inRank = rank % S;
@@ -118,7 +120,7 @@ struct DdaHierLL128Rs {
         for (int k = 0; k < kDdaHierLL128RsBatch; ++k) {
           const int u = base + k;
           if (u < G) {
-            ddaLL128LoadRegsBegin<int8_t>(regs[k], srcBytes + (size_t)(u * S + peerIn) * shardBytes + sl.byte,
+            ddaLL128LoadRegsBegin<int8_t>(regs[k], srcBytes + (size_t)(u * S + peerIn) * srcStride + sl.byte,
                                           sl.bytes, lane, flagLane);
           }
         }
@@ -150,7 +152,7 @@ struct DdaHierLL128Rs {
         valid[k] = q < G - 1;
         pkg[k] = upRank + 1 + (valid[k] ? q : 0);
         if (pkg[k] >= G) pkg[k] -= G;
-        ddaLL128LoadRegsBegin<int8_t>(acc[k], srcBytes + (size_t)(pkg[k] * S + inRank) * shardBytes + sl.byte,
+        ddaLL128LoadRegsBegin<int8_t>(acc[k], srcBytes + (size_t)(pkg[k] * S + inRank) * srcStride + sl.byte,
                                       sl.bytes, lane, flagLane);
       }
       for (int j = 1; j < S; ++j) {
@@ -191,7 +193,7 @@ struct DdaHierLL128Rs {
     const int nIn = S + G - 2;
     const DdaHierLL128Slice sl(s, shardBytes);
     uint64_t acc[kDdaLL128WordsPerThread];
-    ddaLL128LoadRegsBegin<int8_t>(acc, srcBytes + (size_t)rank * shardBytes + sl.byte, sl.bytes, lane, flagLane);
+    ddaLL128LoadRegsBegin<int8_t>(acc, srcBytes + (size_t)rank * srcStride + sl.byte, sl.bytes, lane, flagLane);
     for (int base = 0; base < nIn; base += kPollBatch) {
       const uint64_t* lines[kPollBatch];
       bool valid[kPollBatch];
@@ -230,7 +232,8 @@ __launch_bounds__(kDdaHierLL128RsMaxThreads) __global__ void ddaReduceScatterFab
   T* const* __restrict__ peerScratch, // ddaPeerPtrsDev: scratch bases
   T* __restrict__ recvbuff, // local user output (one shard)
   const T* __restrict__ sendbuff, // local user input (nRanks shards)
-  size_t shardBytes, // per-rank shard payload; multiple of 16
+  size_t shardBytes, // bytes of each shard this launch reduces; multiple of 16
+  size_t srcStride, // bytes between shards in sendbuff (the whole shard, when a launch takes part of it)
   int rank, int scaleInRt, int nGroupsRt,
   uint32_t* __restrict__ epochDev, // per-block LL epoch cells
   int epochLen, // number of cells in epochDev
@@ -244,8 +247,8 @@ __launch_bounds__(kDdaHierLL128RsMaxThreads) __global__ void ddaReduceScatterFab
 #endif
   const int nwarps = blockDim.x / kDdaLL128Warp;
   const uint32_t flag32 = ddaGetLLEpochInc(epochDev, blockIdx.x, 1);
-  const DdaHierLL128Rs<T, ScaleIn, NGroups> rs(peerScratch, recvbuff, sendbuff, shardBytes, rank, scaleInRt,
-                                               nGroupsRt, flag32, bankSize, params);
+  const DdaHierLL128Rs<T, ScaleIn, NGroups> rs(peerScratch, recvbuff, sendbuff, shardBytes, srcStride, rank,
+                                               scaleInRt, nGroupsRt, flag32, bankSize, params);
 
   const size_t gwarp = (size_t)blockIdx.x * (size_t)nwarps + (size_t)warp;
   const size_t wstride = (size_t)gridDim.x * (size_t)nwarps;
