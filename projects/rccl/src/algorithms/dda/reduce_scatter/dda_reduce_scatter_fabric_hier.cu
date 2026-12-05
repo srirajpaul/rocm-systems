@@ -26,6 +26,9 @@
 // the rounds, 2 by the kernel's blocks for round 0 and by STAGE_WARPS extra warps per block during the rounds.
 RCCL_PARAM(DdaRsHierStage, "DDA_RS_HIER_STAGE", 2);
 RCCL_PARAM(DdaRsHierStageWarps, "DDA_RS_HIER_STAGE_WARPS", 16);
+// Experiment: a fixed round size in bytes (rounded down to the slot alignment) instead of the symmetric scheduler's
+// rule; the slots at the top of scratch grow to hold it. 0 keeps the rule.
+RCCL_PARAM(DdaRsHierChunkBytes, "DDA_RS_HIER_CHUNK_BYTES", 0);
 
 namespace {
 
@@ -53,6 +56,7 @@ static DdaRsHierLayout ddaRsHierLayout(ncclComm* comm) {
   const size_t align = ncclSymkRsHierSlotsAlign;
   const size_t slotEntries = size_t(ncclSymkRsHierMaxBlocks) * 2 * (nGroups - 1);
   size_t chunk = std::min<size_t>(ncclSymkRsHierMaxChunkBytes, ncclSymkRsHierSlotsMaxBytes / slotEntries);
+  if (rcclParamDdaRsHierChunkBytes() > 0) chunk = (size_t)rcclParamDdaRsHierChunkBytes();
   chunk = std::max<size_t>(chunk & ~(align - 1), align);
   const size_t flagsBytes =
     (size_t(ncclSymkRsHierMaxBlocks) * dda::common::ddaRsHierFlagsPerBlock(nGroups, scaleIn) * sizeof(uint64_t) +
@@ -102,6 +106,7 @@ static ncclResult_t ncclReduceScatterDdaFabricHierTyped(const void* sendbuff, vo
   const uint32_t chunkBytes = uint32_t(blockBytes >= ncclSymkRsHierChunkSwitchBlockBytes ?
                                          l.chunkBytes :
                                          std::min<size_t>(ncclSymkRsHierMinChunkBytes, l.chunkBytes));
+  const uint32_t launchChunk = rcclParamDdaRsHierChunkBytes() > 0 ? uint32_t(l.chunkBytes) : chunkBytes;
   // 16-byte packs need every rank's block aligned, not just ours.
   const bool aligned = ((uintptr_t)sendbuff | (uintptr_t)recvbuff | recvBytes) % 16 == 0;
 
@@ -119,7 +124,7 @@ static ncclResult_t ncclReduceScatterDdaFabricHierTyped(const void* sendbuff, vo
   INFO(NCCL_COLL,
        "DDA fabric ReduceScatter: launching hierarchical kernel: nRanks=%d recvcount=%zu scaleIn=%d groups=%d "
        "grid=%d block=%d chunk=%u stage=%d",
-       nRanks, recvcount, l.scaleIn, l.nGroups, nBlocks, nThreads, chunkBytes, stage);
+       nRanks, recvcount, l.scaleIn, l.nGroups, nBlocks, nThreads, launchChunk, stage);
 
   const hipEvent_t stopEvent = rcclTakeAddonStopEvent(comm);
   constexpr int kNarrow = dda::common::kDdaRsHierThreads, kMid = dda::common::kDdaRsHierMidThreads,
@@ -136,7 +141,7 @@ static ncclResult_t ncclReduceScatterDdaFabricHierTyped(const void* sendbuff, vo
   hipExtLaunchKernelGGL(kernel, dim3(nBlocks), dim3(nThreads), 0, stream,
                         /*startEvent=*/nullptr, stopEvent, /*flags=*/0, inPeers, regions,
                         static_cast<const T*>(sendbuff), static_cast<T*>(recvbuff), recvcount, comm->rank, l.scaleIn,
-                        l.nGroups, chunkBytes, l.flagsOffset, l.slotsOffset, aligned, stage, barrierHost,
+                        l.nGroups, launchChunk, l.flagsOffset, l.slotsOffset, aligned, stage, barrierHost,
                         dda::common::DdaKernelParams{comm->abortFlagDev});
   CUDACHECK(cudaGetLastError());
   return ncclSuccess;
