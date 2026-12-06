@@ -22,14 +22,11 @@
 #include <cstddef>
 #include <cstdint>
 
-// Where the input is staged into scratch: 0 by plain copies before the kernel, 1 by the kernel's blocks before
-// the rounds, 2 by the kernel's blocks for round 0 and by STAGE_WARPS extra warps per block during the rounds.
-RCCL_PARAM(DdaRsHierStage, "DDA_RS_HIER_STAGE", 2);
+// Warps per block that stage the input during the rounds, beside the sending and finishing ones.
 RCCL_PARAM(DdaRsHierStageWarps, "DDA_RS_HIER_STAGE_WARPS", 16);
 // Slot sets per block; 0 picks them by package count (see kDdaRsHierDeepSlotGroups).
 RCCL_PARAM(DdaRsHierSlotSets, "DDA_RS_HIER_SLOT_SETS", 0);
-// Staging ring sets per block (0 = stage the whole input). With STAGE=2, the input is staged through a ring of
-// that many rounds per block, so the call size is not bound by the scratch.
+// Most staging ring sets per block; 0 takes as many as the scratch holds (see ddaRsHierRingSets).
 RCCL_PARAM(DdaRsHierRing, "DDA_RS_HIER_RING", 0);
 
 namespace {
@@ -37,33 +34,26 @@ namespace {
 using nccl_dda_detail::DdaFabricBarrierState;
 
 // Where the hierarchical ReduceScatter keeps its flags and slots: a region at the top of every rank's DDA
-// scratch, below which the staged input, or the staging ring, goes. Per block of the kernel, a row of ready/credit
-// flags, then slotSets rounds of landing slots, one per other package. With few packages the slots take the symmetric
-// hierarchical kernel's sizes; with more they hold the small rounds those comms use. Scratch is zeroed at init,
-// so the flags start counting from zero.
+// scratch, below which the staging ring goes. Per block of the kernel, a row of ready/credit flags, then slotSets
+// rounds of landing slots, one per other package. With few packages the slots take the symmetric hierarchical
+// kernel's sizes; with more they hold the small rounds those comms use. Scratch is zeroed at init, so the flags
+// start counting from zero.
 struct DdaRsHierLayout {
   int scaleIn = 0; // ranks per package; 0 where the comm isn't hierarchical
   int nGroups = 0; // packages
   int slotSets = 0;
-  int ringSets = 0; // staging ring sets per block; 0 stages the whole input
   size_t chunkBytes = 0; // largest chunk the slots hold
-  size_t flagsOffset = 0; // from the scratch base; also the most input the scratch can stage
+  size_t flagsOffset = 0; // from the scratch base; also the bytes the staging ring may take
   size_t slotsOffset = 0;
 };
 
-static DdaRsHierLayout ddaRsHierLayout(ncclComm* comm) {
+// The layout with the given slot sets, or none (scaleIn 0) where the scratch cannot also hold
+// kDdaRsHierMinRingSets ring sets of the largest launch.
+static DdaRsHierLayout ddaRsHierLayoutWith(ncclComm* comm, int scaleIn, int slotSets) {
   DdaRsHierLayout l;
-  if (comm->ddaScratch == nullptr || !ncclSymkHierAvailable(comm)) return l;
-  const int nRanks = comm->nRanks;
-  const int scaleIn = computeHierScaleInSize(comm);
-  if (scaleIn < 2 || nRanks % scaleIn != 0 || nRanks / scaleIn < 2) return l;
-  const int nGroups = nRanks / scaleIn;
+  const int nGroups = comm->nRanks / scaleIn;
   const size_t align = ncclSymkRsHierSlotsAlign;
   using namespace dda::common;
-  const int slotSets = rcclParamDdaRsHierSlotSets() > 0 ?
-                         int(std::min<int64_t>(std::max<int64_t>(rcclParamDdaRsHierSlotSets(), 2), 16)) :
-                       nGroups >= kDdaRsHierDeepSlotGroups ? kDdaRsHierDeepSlotSets :
-                                                             kDdaRsHierSlotSets;
   const size_t slotEntries = size_t(ncclSymkRsHierMaxBlocks) * slotSets * (nGroups - 1);
   size_t chunk = nGroups >= kDdaRsHierSmallRoundGroups ?
                    size_t(kDdaRsHierSmallRoundBytes) :
@@ -75,34 +65,49 @@ static DdaRsHierLayout ddaRsHierLayout(ncclComm* comm) {
      align - 1) &
     ~(align - 1);
   const size_t regionBytes = flagsBytes + slotEntries * chunk;
-  const int ringSets = rcclParamDdaRsHierStage() == kDdaRsHierStageOverlap && rcclParamDdaRsHierRing() > 0 ?
-                         int(std::min<int64_t>(std::max<int64_t>(rcclParamDdaRsHierRing(), 2), 16)) :
-                         0;
-  const size_t ringBytes = size_t(ncclSymkRsHierMaxBlocks) * ringSets * (scaleIn - 1) * nGroups * chunk;
+  const size_t ringBytes = size_t(ncclSymkRsHierMaxBlocks) * kDdaRsHierMinRingSets * (scaleIn - 1) * nGroups * chunk;
   // Every rank sizes its scratch alike, so the region sits at the same offset on all of them.
   if (comm->ddaScratchBytes < regionBytes + ringBytes + align) return l;
   l.scaleIn = scaleIn;
   l.nGroups = nGroups;
   l.slotSets = slotSets;
-  l.ringSets = ringSets;
   l.chunkBytes = chunk;
   l.flagsOffset = (comm->ddaScratchBytes - regionBytes) & ~(align - 1);
   l.slotsOffset = l.flagsOffset + flagsBytes;
   return l;
 }
 
-// Copies into this rank's scratch the input its package peers read: the blocks owned by ranks whose
-// place in their package differs from ours, one plain copy each (a strided 2D copy runs at about half the
-// rate). Scratch keeps sendbuff's layout.
-static ncclResult_t ddaRsHierStage(ncclComm* comm, DdaRsHierLayout const& l, const void* sendbuff, size_t recvBytes,
-                                   cudaStream_t stream) {
-  char* dst = static_cast<char*>(comm->ddaScratch);
-  const char* src = static_cast<const char*>(sendbuff);
-  for (int r = 0; r < comm->nRanks; r++) {
-    if (r % l.scaleIn == comm->rank % l.scaleIn) continue;
-    CUDACHECK(cudaMemcpyAsync(dst + r * recvBytes, src + r * recvBytes, recvBytes, cudaMemcpyDeviceToDevice, stream));
+static DdaRsHierLayout ddaRsHierLayout(ncclComm* comm) {
+  if (comm->ddaScratch == nullptr || !ncclSymkHierAvailable(comm)) return {};
+  const int nRanks = comm->nRanks;
+  const int scaleIn = computeHierScaleInSize(comm);
+  if (scaleIn < 2 || nRanks % scaleIn != 0 || nRanks / scaleIn < 2) return {};
+  const int nGroups = nRanks / scaleIn;
+  using namespace dda::common;
+  if (rcclParamDdaRsHierSlotSets() > 0) {
+    return ddaRsHierLayoutWith(comm, scaleIn,
+                               int(std::min<int64_t>(std::max<int64_t>(rcclParamDdaRsHierSlotSets(), 2), 16)));
   }
-  return ncclSuccess;
+  // Where the deep slots leave too little room for the ring, two slot sets: they gain less than the ring does.
+  DdaRsHierLayout l = ddaRsHierLayoutWith(
+    comm, scaleIn, nGroups >= kDdaRsHierDeepSlotGroups ? kDdaRsHierDeepSlotSets : kDdaRsHierSlotSets);
+  return l.scaleIn != 0 ? l : ddaRsHierLayoutWith(comm, scaleIn, kDdaRsHierSlotSets);
+}
+
+// Staging ring sets per block for a launch of nBlocks blocks on recvcount elements in rounds of chunkBytes (the
+// first firstBytes): one per round of the largest block when the scratch holds them, so the ring never wraps;
+// else as many as it holds (at least kDdaRsHierMinRingSets, see ddaRsHierLayoutWith).
+static int ddaRsHierRingSets(DdaRsHierLayout const& l, int nBlocks, size_t recvcount, size_t eltBytes,
+                             size_t chunkBytes, size_t firstBytes) {
+  // The kernel's split: whole 1 KiB cells, the same count to each block.
+  const size_t cellElts = 1024 / eltBytes;
+  const size_t blockElts = ((recvcount + cellElts - 1) / cellElts + nBlocks - 1) / nBlocks * cellElts;
+  const size_t roundElts = chunkBytes / eltBytes, firstElts = firstBytes / eltBytes;
+  const size_t rounds = blockElts <= firstElts ? 1 : 1 + (blockElts - firstElts + roundElts - 1) / roundElts;
+  const size_t setBytes = size_t(nBlocks) * (l.scaleIn - 1) * l.nGroups * chunkBytes;
+  size_t sets = std::min(rounds, l.flagsOffset / setBytes);
+  if (rcclParamDdaRsHierRing() > 0) sets = std::min<size_t>(sets, rcclParamDdaRsHierRing());
+  return int(std::min<size_t>(sets, INT32_MAX));
 }
 
 template <typename T>
@@ -111,9 +116,8 @@ static ncclResult_t ncclReduceScatterDdaFabricHierTyped(const void* sendbuff, vo
   const int nRanks = comm->nRanks;
   const size_t recvBytes = recvcount * sizeof(T);
   const DdaRsHierLayout l = ddaRsHierLayout(comm);
-  if (l.scaleIn == 0 || (l.ringSets == 0 && nRanks * recvBytes > l.flagsOffset)) {
-    WARN("DDA fabric hierarchical reduce-scatter: %zu bytes of input; comm scratch stages at most %zu",
-         nRanks * recvBytes, l.flagsOffset);
+  if (l.scaleIn == 0) {
+    WARN("DDA fabric hierarchical reduce-scatter: the comm scratch has no room for the staging ring and slots");
     return ncclInvalidArgument;
   }
 
@@ -132,25 +136,22 @@ static ncclResult_t ncclReduceScatterDdaFabricHierTyped(const void* sendbuff, vo
                    std::min(dda::common::kDdaRsHierFirstRoundBytes, chunkBytes) :
                    chunkBytes;
   }
+  const int ringSets = ddaRsHierRingSets(l, nBlocks, recvcount, sizeof(T), chunkBytes, firstBytes);
   // 16-byte packs need every rank's block aligned, not just ours.
   const bool aligned = ((uintptr_t)sendbuff | (uintptr_t)recvbuff | recvBytes) % 16 == 0;
 
   auto* barrierState = static_cast<DdaFabricBarrierState*>(comm->ddaFabricBarrierState);
   dda::common::FabricGpuBarrier barrierHost = barrierState->barrierHost;
 
-  const int stage = int(std::min<int64_t>(std::max<int64_t>(rcclParamDdaRsHierStage(), 0), 2));
-  if (stage == dda::common::kDdaRsHierStageHost) NCCLCHECK(ddaRsHierStage(comm, l, sendbuff, recvBytes, stream));
   const int stageWarps = int(std::min<int64_t>(std::max<int64_t>(rcclParamDdaRsHierStageWarps(), 1),
                                                (dda::common::kDdaRsHierMaxThreads - dda::common::kDdaRsHierThreads) /
                                                  dda::common::kDdaRsHierWarpThreads));
-  const int extraWarps = stage == dda::common::kDdaRsHierStageOverlap ? stageWarps : 0;
-  const int nThreads = dda::common::kDdaRsHierThreads + extraWarps * dda::common::kDdaRsHierWarpThreads;
+  const int nThreads = dda::common::kDdaRsHierThreads + stageWarps * dda::common::kDdaRsHierWarpThreads;
 
   INFO(NCCL_COLL,
        "DDA fabric ReduceScatter: launching hierarchical kernel: nRanks=%d recvcount=%zu scaleIn=%d groups=%d "
-       "grid=%d block=%d chunk=%u first=%u slotSets=%d ringSets=%d stage=%d",
-       nRanks, recvcount, l.scaleIn, l.nGroups, nBlocks, nThreads, chunkBytes, firstBytes, l.slotSets, l.ringSets,
-       stage);
+       "grid=%d block=%d chunk=%u first=%u slotSets=%d ringSets=%d",
+       nRanks, recvcount, l.scaleIn, l.nGroups, nBlocks, nThreads, chunkBytes, firstBytes, l.slotSets, ringSets);
 
   const hipEvent_t stopEvent = rcclTakeAddonStopEvent(comm);
   constexpr int kNarrow = dda::common::kDdaRsHierThreads, kMid = dda::common::kDdaRsHierMidThreads,
@@ -167,8 +168,8 @@ static ncclResult_t ncclReduceScatterDdaFabricHierTyped(const void* sendbuff, vo
   hipExtLaunchKernelGGL(kernel, dim3(nBlocks), dim3(nThreads), 0, stream,
                         /*startEvent=*/nullptr, stopEvent, /*flags=*/0, inPeers, regions,
                         static_cast<const T*>(sendbuff), static_cast<T*>(recvbuff), recvcount, comm->rank, l.scaleIn,
-                        l.nGroups, chunkBytes, firstBytes, l.slotSets, l.ringSets, l.flagsOffset, l.slotsOffset,
-                        aligned, stage, barrierHost,
+                        l.nGroups, chunkBytes, firstBytes, l.slotSets, ringSets, l.flagsOffset, l.slotsOffset,
+                        aligned, barrierHost,
                         dda::common::DdaKernelParams{comm->abortFlagDev});
   CUDACHECK(cudaGetLastError());
   return ncclSuccess;
@@ -184,7 +185,8 @@ uint32_t ncclReduceScatterDdaFabricHierBlocks(ncclComm* comm, size_t recvcount, 
 size_t ncclReduceScatterDdaFabricHierMaxBytes(ncclComm* comm) {
   if (!rcclParamDdaRsHier() || comm->ddaFabricBarrierState == nullptr || comm->ddaPeerPtrsDev == nullptr) return 0;
   const DdaRsHierLayout l = ddaRsHierLayout(comm);
-  const size_t cap = l.scaleIn == 0 ? 0 : l.ringSets ? SIZE_MAX : l.flagsOffset;
+  // With the staging ring, any size fits.
+  const size_t cap = l.scaleIn == 0 ? 0 : SIZE_MAX;
   return rcclParamDdaRsHierMaxBytes() > 0 ? std::min(cap, (size_t)rcclParamDdaRsHierMaxBytes()) : cap;
 }
 

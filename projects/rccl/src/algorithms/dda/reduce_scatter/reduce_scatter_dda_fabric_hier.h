@@ -4,11 +4,11 @@
  * Hierarchical DDA reduce-scatter kernel for the fabric/VMM path on partitioned
  * cards (gfx1250 DPX). It is the symmetric ReduceScatter_HierLsaLDST kernel
  * (src/device/symmetric/reduce_scatter.cuh) on DDA buffers: peers read each
- * other's input from the DDA scratch the host stages it into, and the landing
+ * other's input from the DDA scratch the kernel stages it into, and the landing
  * slots and ready/credit flags live in a region at the top of that scratch.
  *
- * The host stages into scratch only the input that package peers read; a rank
- * reads its own copy straight from sendbuff.
+ * The kernel stages into scratch only the input that package peers read, a round
+ * at a time into a ring; a rank reads its own copy straight from sendbuff.
  * See LICENSE.txt for license information.
  ************************************************************************/
 
@@ -21,8 +21,8 @@
 
 namespace dda::common {
 
-// Threads per block that send and finish, as the symmetric kernels launch. Staging overlapped with the
-// rounds adds warps beyond these, up to kDdaRsHierMaxThreads. The kernel is built for 256, 512 and 768
+// Threads per block that send and finish, as the symmetric kernels launch. Staging warps, overlapped with
+// the rounds, come beyond these, up to kDdaRsHierMaxThreads. The kernel is built for 256, 512 and 768
 // threads and launched with the smallest that fits: a launch bound above the block costs registers.
 constexpr int kDdaRsHierThreads = 256;
 constexpr int kDdaRsHierMidThreads = 512;
@@ -41,21 +41,16 @@ constexpr uint32_t kDdaRsHierFirstRoundBytes = 8 << 10;
 constexpr int kDdaRsHierSlotSets = 2;
 constexpr int kDdaRsHierDeepSlotGroups = 16;
 constexpr int kDdaRsHierDeepSlotSets = 4;
+// Staging ring sets per block: one per round where the scratch holds them, so the ring never wraps; else as many
+// as it holds, at least this many, with which the staging warps seldom wait on their package peers' reads.
+constexpr int kDdaRsHierMinRingSets = 3;
 
 // Words in a block's row of flags: the symmetric kernel's ready counts, round count and credit counts, then
-// one staging count from each other rank of our package (how many rounds of its input it has staged), then for
-// the staging ring, from each of them the rounds of our ring its senders and then its finishers have read.
+// one staging count from each other rank of our package (how many rounds of its input it has staged), then from
+// each of them the rounds of our staging ring its senders and then its finishers have read.
 __host__ __device__ constexpr int ddaRsHierFlagsPerBlock(int nGroups, int scaleIn) {
   return ncclSymkRsHierFlagsPerBlock(nGroups) + 3 * (scaleIn - 1);
 }
-
-// Where the kernel stages its input into scratch.
-enum DdaRsHierStage : int {
-  kDdaRsHierStageHost = 0,    // the host copies it before the launch
-  kDdaRsHierStageFirst = 1,   // every warp copies the block's whole range before the rounds
-  kDdaRsHierStageOverlap = 2, // every warp copies round 0, then extra warps copy the rest during the rounds;
-                              // their counts publish every round, so the kernel skips the opening barrier
-};
 
 // How the hierarchical ReduceScatter runs reduceBatch: plain loads through the global aperture, the
 // packages' slots written side by side, and each group of sources in flight together.
@@ -71,14 +66,15 @@ template <typename T, int ScaleIn>
 struct DdaRsHierGeom {
   int rank, scaleIn, nGroups, inRank, upRank;
   size_t nAllElts;
-  // Our package's copies of the input, copy 0 our own: sendbuff for us, staged scratch for the others.
+  // Our package's copies of the input, copy 0 our own: sendbuff for us, this block's part of the staging ring
+  // for the others.
   // Held in registers when the package size is known, since stores through the slots would otherwise
   // make every source pointer reload from the peer table.
   T* copies[ScaleIn > 0 ? ScaleIn : 1];
   T* const* inPeers;
   T* selfIn;
-  // With ringSets > 0 the other copies are staging rings, not the whole input: per block, ringSets rounds, each
-  // per other place in the package and per package ringElts.
+  // Each rank's staging ring: per block, ringSets rounds, each per other place in the package and per package
+  // ringElts.
   int ringSets;
   size_t ringElts;
 
@@ -103,7 +99,6 @@ struct DdaRsHierGeom {
   }
   // Where this block's part of copyRank(i)'s ring starts at the rounds it stages for our place in the package.
   __device__ __forceinline__ size_t ringBlock(int i) const {
-    if (ringSets == 0) return 0;
     int const from = copyRank(i) % scaleIn;
     return (size_t(blockIdx.x) * ringSets * (scaleIn - 1) + (inRank < from ? inRank : inRank - 1)) * nGroups *
            ringElts;
@@ -114,13 +109,13 @@ struct DdaRsHierGeom {
   }
   // Offset of a round's set within a block's ring.
   __device__ __forceinline__ size_t ringOff(uint64_t round) const {
-    return ringSets == 0 ? 0 : size_t(round % uint64_t(ringSets)) * (scaleIn - 1) * nGroups * ringElts;
+    return size_t(round % uint64_t(ringSets)) * (scaleIn - 1) * nGroups * ringElts;
   }
   // Copy i of the block package pkg's rank in our place owns, from lo, the round's first element; ringOff is
   // the round's ring set.
   __device__ __forceinline__ T* src(int i, int pkg, size_t lo, size_t ringOff) const {
-    if (ringSets > 0 && i > 0) return copy(i) + ringOff + size_t(pkg) * ringElts;
-    return copy(i) + size_t(pkg * scaleIn + inRank) * nAllElts + lo;
+    if (i > 0) return copy(i) + ringOff + size_t(pkg) * ringElts;
+    return selfIn + size_t(pkg * scaleIn + inRank) * nAllElts + lo;
   }
   // Rank of scaleUp s + 1 places up from ours: where our s-th send goes, and whose credits we wait on.
   __device__ __forceinline__ int peerUp(int s) const {
@@ -151,14 +146,13 @@ __device__ __forceinline__ uint64_t* ddaRsHierFlagRow(char* const* scratch, size
 }
 
 // Copies the range [lo, hi) of the blocks our package peers read (those of ranks whose place in their package
-// differs from ours) from sendbuff into our scratch, with threads tid of nThreads. Only this block's namesakes
-// read the range. Scratch keeps sendbuff's layout, or with ringElts > 0 it is the round's ring set, which
-// starts at element roundLo. Each thread keeps Unroll strided 16-byte lines of one block in flight: one at a time, the
-// copy is latency-bound.
+// differs from ours) from sendbuff into ringSet, the round's set of our staging ring, which starts at element
+// roundLo, with threads tid of nThreads. Only this block's namesakes read the range. Each thread keeps Unroll
+// strided 16-byte lines of one block in flight: one at a time, the copy is latency-bound.
 template <typename T>
-__device__ __forceinline__ void ddaRsHierStageRange(T* scratch, const T* sendbuff, size_t nElts, size_t lo, size_t hi,
+__device__ __forceinline__ void ddaRsHierStageRange(T* ringSet, const T* sendbuff, size_t nElts, size_t lo, size_t hi,
                                                     int rank, int scaleIn, int nRanks, bool aligned, int tid,
-                                                    int nThreads, size_t ringElts = 0, size_t roundLo = 0) {
+                                                    int nThreads, size_t ringElts, size_t roundLo) {
   constexpr int EltsPerPack = 16 / sizeof(T);
   constexpr int Unroll = 4;
   const int inRank = rank % scaleIn;
@@ -166,9 +160,8 @@ __device__ __forceinline__ void ddaRsHierStageRange(T* scratch, const T* sendbuf
   for (int r = 0; r < nRanks; r++) {
     if (r % scaleIn == inRank) continue;
     int const from = r % scaleIn;
-    T* dst = ringElts == 0 ? scratch + r * nElts :
-                             scratch + (size_t(from < inRank ? from : from - 1) * (nRanks / scaleIn) + r / scaleIn) *
-                                         ringElts - roundLo;
+    T* dst = ringSet + (size_t(from < inRank ? from : from - 1) * (nRanks / scaleIn) + r / scaleIn) * ringElts -
+             roundLo;
     const T* src = sendbuff + r * nElts;
     size_t done = lo;
     if (aligned) {
@@ -244,12 +237,11 @@ __device__ void ddaRsHierFinish(DdaRsHierGeom<T, ScaleIn> const& g, Red red, ncc
     /*srcPtrCommonMask=*/aligned ? 15u : 0u, /*getSrcPtrMasked=*/[&] __device__(int) -> unsigned { return 0u; });
 }
 
-// With the staging ring, tells each other rank of our package that a role (word 0 senders, scaleIn - 1
-// finishers) has read the rounds of its ring that value counts.
+// Tells each other rank of our package that a role (word 0 senders, scaleIn - 1 finishers) has read the rounds
+// of its staging ring that value counts.
 template <typename T, int ScaleIn>
 __device__ __forceinline__ void ddaRsHierReadBack(char* const* regions, size_t flagsOffset,
                                                   DdaRsHierGeom<T, ScaleIn> const& g, int word, uint64_t value) {
-  if (g.ringSets == 0) return;
 #pragma unroll 1
   for (int i = 1; i < g.scaleIn; i++) {
     // We are copy scaleIn - i of copyRank(i), as with the staging counts.
@@ -265,15 +257,15 @@ __device__ __forceinline__ void ddaRsHierReadBack(char* const* regions, size_t f
 // range of every rank's block, so a block only meets its namesakes on the other ranks.
 template <typename T, int ScaleIn, int MaxThreads>
 __global__ __launch_bounds__(MaxThreads) void ddaReduceScatterFabricHier(
-  // Every rank's scratch: its staged input (or ring) from 0, its flags at flagsOffset, its slots at slotsOffset.
+  // Every rank's scratch: its staging ring from 0, its flags at flagsOffset, its slots at slotsOffset.
   // inPeers and regions are the same read-only table, passed twice: each __restrict__ table keeps its loads from
   // being redone after every store through a slot pointer, which one shared table does not manage.
   T* const* __restrict__ inPeers, char* const* __restrict__ regions, const T* selfIn, T* output, size_t nElts,
   int rank, int scaleIn, int nGroups,
-  // Rounds are chunkBytes, except the first, which is firstBytes (at most chunkBytes). With ringSets > 0 (staging
-  // overlapped only) the input is staged through a ring of that many rounds per block.
+  // Rounds are chunkBytes, except the first, which is firstBytes (at most chunkBytes). The staging ring holds
+  // ringSets rounds per block.
   uint32_t chunkBytes, uint32_t firstBytes, int slotSets, int ringSets, size_t flagsOffset, size_t slotsOffset,
-  bool aligned, int stage, FabricGpuBarrier barrier, DdaKernelParams params) {
+  bool aligned, FabricGpuBarrier barrier, DdaKernelParams params) {
   using Acc = typename ncclSymkAccumType<FuncSum, T, /*nvls=*/false>::Type;
   FuncSum<Acc> red(0);
   size_t const RoundElts = chunkBytes / sizeof(T);
@@ -286,7 +278,7 @@ __global__ __launch_bounds__(MaxThreads) void ddaReduceScatterFabricHier(
   uint64_t* credit = flags + nGroups;
   // Rounds each other rank of our package has staged, in the order of copyRank.
   uint64_t* staged = flags + ncclSymkRsHierFlagsPerBlock(nGroups);
-  // With the ring, the rounds of it each other rank of our package has read, by its senders then its finishers.
+  // The rounds of our ring each other rank of our package has read, by its senders then its finishers.
   uint64_t* readBack = staged + g.scaleIn - 1;
   // Peers never write the round count, so it carries over from this block's last launch.
   uint64_t seq = flags[nPeers];
@@ -311,23 +303,17 @@ __global__ __launch_bounds__(MaxThreads) void ddaReduceScatterFabricHier(
   size_t lo = min(blockIdx.x * cellsPerBlock * cellElts, nElts);
   size_t const hi = min(lo + cellsPerBlock * cellElts, nElts);
 
-  // With staging overlapped, every warp copies round 0, the staging warps copy the rest, and their counts
-  // publish every round, round 0 included: they raise it after the block-wide sync that follows this copy.
-  bool const overlap = stage == kDdaRsHierStageOverlap;
+  // Every warp copies round 0, the staging warps copy the rest during the rounds, and their counts publish
+  // every round, round 0 included: they raise it after the block-wide sync that follows this copy. With the
+  // counts, and the last launch's closing barrier for the slots and the ring, no opening barrier is needed.
   // This block's set of our ring for a round.
   auto myRing = [&](uint64_t r) -> T* {
     return inPeers[rank] + size_t(blockIdx.x) * ringSets * (g.scaleIn - 1) * nGroups * RoundElts + g.ringOff(r);
   };
-  size_t const firstHi = overlap ? min(lo + FirstElts, hi) : hi;
-  if (stage != kDdaRsHierStageHost) {
-    ddaRsHierStageRange(ringSets ? myRing(0) : inPeers[rank], selfIn, nElts, lo, firstHi, rank, g.scaleIn,
-                        g.scaleIn * nGroups, aligned, threadIdx.x, blockDim.x, ringSets ? RoundElts : 0, lo);
-  }
+  size_t const firstHi = min(lo + FirstElts, hi);
+  ddaRsHierStageRange(myRing(0), selfIn, nElts, lo, firstHi, rank, g.scaleIn, g.scaleIn * nGroups, aligned,
+                      threadIdx.x, blockDim.x, RoundElts, lo);
   ncclCoopNamedBarrierInit();
-  // Every rank's staged input is in its scratch, and no peer still reads the slots this launch's first
-  // two rounds use. With staging overlapped the counts see to the first and the last launch's closing barrier
-  // to the second, so the opening barrier would only cost a round trip.
-  if (!overlap) barrier.syncOnSameBlockIdx<true /* hasPreviousMemAccess */, true /* hasSubsequentMemAccess */>();
 
   uint64_t round = 0;
   if (stager) {
@@ -339,15 +325,14 @@ __global__ __launch_bounds__(MaxThreads) void ddaReduceScatterFabricHier(
       if (from < to) {
         // The ring set last held the round ringSets back: wait until every package peer's senders and finishers
         // have read it.
-        if (ringSets && round >= uint64_t(ringSets)) {
+        if (round >= uint64_t(ringSets)) {
           if (role.thread_rank() == 0) {
             ddaRsHierWaitFlags(params, readBack, 2 * (g.scaleIn - 1), seq + round - ringSets + 1);
           }
           role.sync();
         }
-        ddaRsHierStageRange(ringSets ? myRing(round) : inPeers[rank], selfIn, nElts, from, to, rank, g.scaleIn,
-                            g.scaleIn * nGroups, aligned, role.thread_rank(), role.size(), ringSets ? RoundElts : 0,
-                            lo);
+        ddaRsHierStageRange(myRing(round), selfIn, nElts, from, to, rank, g.scaleIn, g.scaleIn * nGroups, aligned,
+                            role.thread_rank(), role.size(), RoundElts, lo);
       }
       role.sync();
       if (role.thread_rank() == 0) {
@@ -363,20 +348,17 @@ __global__ __launch_bounds__(MaxThreads) void ddaReduceScatterFabricHier(
     }
     lo = hi;
   }
-  bool const waitStaged = overlap;
 #pragma unroll 1
   for (; lo < hi; lo += round == 0 ? FirstElts : RoundElts, round++) {
     int n = int(min(round == 0 ? FirstElts : RoundElts, hi - lo));
     if (sender) {
-      // The slots for this launch's first slotSets rounds are free (see the opening barrier). After that, a
-      // round's slots last held the round slotSets back, which each owner credits once it has read it.
-      if (round >= uint64_t(slotSets) || waitStaged) {
-        if (role.thread_rank() == 0) {
-          if (round >= uint64_t(slotSets)) ddaRsHierWaitFlags(params, credit, nPeers, seq + round - slotSets + 1);
-          if (waitStaged) ddaRsHierWaitFlags(params, staged, g.scaleIn - 1, seq + round + 1);
-        }
-        role.sync();
+      // The slots for this launch's first slotSets rounds are free (the last launch's closing barrier). After
+      // that, a round's slots last held the round slotSets back, which each owner credits once it has read it.
+      if (role.thread_rank() == 0) {
+        if (round >= uint64_t(slotSets)) ddaRsHierWaitFlags(params, credit, nPeers, seq + round - slotSets + 1);
+        ddaRsHierWaitFlags(params, staged, g.scaleIn - 1, seq + round + 1);
       }
+      role.sync();
       ddaRsHierSend(g, red, role, regions, slotsOffset, lo, round, n, chunkBytes, aligned, slotSets, g.ringOff(round));
       role.sync();
       if (role.thread_rank() == 0) {
@@ -392,7 +374,7 @@ __global__ __launch_bounds__(MaxThreads) void ddaReduceScatterFabricHier(
       char const* slots = ddaRsHierSlots(regions, slotsOffset, nGroups, rank, round, chunkBytes, slotSets);
       if (role.thread_rank() == 0) {
         ddaRsHierWaitFlags(params, ready, nPeers, seq + round + 1);
-        if (waitStaged) ddaRsHierWaitFlags(params, staged, g.scaleIn - 1, seq + round + 1);
+        ddaRsHierWaitFlags(params, staged, g.scaleIn - 1, seq + round + 1);
       }
       role.sync();
       ddaRsHierFinish(g, red, role, slots, output, lo, n, chunkBytes, aligned, g.ringOff(round));
