@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 // Where the input is staged into scratch: 0 by plain copies before the kernel, 1 by the kernel's blocks before
 // the rounds, 2 by the kernel's blocks for round 0 and by STAGE_WARPS extra warps per block during the rounds.
@@ -28,10 +29,74 @@ RCCL_PARAM(DdaRsHierStage, "DDA_RS_HIER_STAGE", 2);
 RCCL_PARAM(DdaRsHierStageWarps, "DDA_RS_HIER_STAGE_WARPS", 16);
 // Slot sets per block; 0 picks them by package count (see kDdaRsHierDeepSlotGroups).
 RCCL_PARAM(DdaRsHierSlotSets, "DDA_RS_HIER_SLOT_SETS", 0);
+// EXPERIMENT (not for commit): per-block profile, a small last round, and warps joining the last round.
+RCCL_PARAM(DdaRsHierProf, "DDA_RS_HIER_PROF", 0);
+RCCL_PARAM(DdaRsHierProfEvery, "DDA_RS_HIER_PROF_EVERY", 20);
+RCCL_PARAM(DdaRsHierLastBytes, "DDA_RS_HIER_LAST_BYTES", 0);
+RCCL_PARAM(DdaRsHierJoinLast, "DDA_RS_HIER_JOIN_LAST", 0);
+// EXPERIMENT: overlapped staging pushes into the reader's scratch: bit 0 round 0, bit 1 rounds 1 on; and which
+// package ranks push: 0 all, 1 place 0 (even) only, 2 place 1 (odd) only.
+RCCL_PARAM(DdaRsHierPush, "DDA_RS_HIER_PUSH", 0);
+RCCL_PARAM(DdaRsHierPushParity, "DDA_RS_HIER_PUSH_PARITY", 0);
 
 namespace {
 
 using nccl_dda_detail::DdaFabricBarrierState;
+
+// EXPERIMENT (not for commit): the per-block profile buffer, and a dump every PROF_EVERY launches. The dump
+// syncs the stream, so only that launch's neighbours are disturbed. One line per rank and dump, in us:
+// median and max over blocks of each phase.
+static uint64_t* ddaRsHierProfBuffer() {
+  static uint64_t* buf = nullptr;
+  if (buf == nullptr) {
+    const size_t bytes = size_t(ncclSymkRsHierMaxBlocks) * dda::common::kRsProfWords * sizeof(uint64_t);
+    CUDACHECKIGNORE(cudaMalloc(&buf, bytes));
+    CUDACHECKIGNORE(cudaMemset(buf, 0, bytes));
+  }
+  return buf;
+}
+
+static void ddaRsHierProfDump(ncclComm* comm, uint64_t* buf, int nBlocks, size_t totalBytes, cudaStream_t stream) {
+  static uint64_t launches = 0;
+  static double usPerTick = 0;
+  if (++launches % uint64_t(std::max<int64_t>(rcclParamDdaRsHierProfEvery(), 1)) != 0) return;
+  if (usPerTick == 0) {
+    int kHz = 0;
+    CUDACHECKIGNORE(hipDeviceGetAttribute(&kHz, hipDeviceAttributeWallClockRate, comm->cudaDev));
+    usPerTick = kHz > 0 ? 1000.0 / kHz : 0.01;
+  }
+  constexpr int W = dda::common::kRsProfWords;
+  std::vector<uint64_t> h(size_t(nBlocks) * W);
+  CUDACHECKIGNORE(cudaStreamSynchronize(stream));
+  CUDACHECKIGNORE(cudaMemcpy(h.data(), buf, h.size() * sizeof(uint64_t), cudaMemcpyDeviceToHost));
+  using namespace dda::common;
+  const char* names[] = {"span", "open", "send", "finish", "stage", "closeWait", "creditW", "sendStgW", "sendBusy",
+                         "readyW", "finStgW", "finBusy", "stageBusy", "rounds", "joinW", "joinBusy"};
+  constexpr int M = 16;
+  std::vector<double> v[M];
+  for (int b = 0; b < nBlocks; b++) {
+    const uint64_t* p = &h[size_t(b) * W];
+    auto d = [&](uint64_t x, uint64_t y) { return y >= x && x != 0 ? (y - x) * usPerTick : 0.0; };
+    const uint64_t lastRole = std::max(p[kRsProfSendEnd], p[kRsProfFinishEnd]);
+    double vals[M] = {d(p[kRsProfStart], p[kRsProfClose]), d(p[kRsProfStart], p[kRsProfOpen]),
+                      d(p[kRsProfOpen], p[kRsProfSendEnd]), d(p[kRsProfOpen], p[kRsProfFinishEnd]),
+                      p[kRsProfStageEnd] ? d(p[kRsProfOpen], p[kRsProfStageEnd]) : 0.0,
+                      d(lastRole, p[kRsProfClose]), p[kRsProfCreditWait] * usPerTick,
+                      p[kRsProfSendStaged] * usPerTick, p[kRsProfSendBusy] * usPerTick,
+                      p[kRsProfReadyWait] * usPerTick, p[kRsProfFinishStaged] * usPerTick,
+                      p[kRsProfFinishBusy] * usPerTick, p[kRsProfStageBusy] * usPerTick, double(p[kRsProfRounds]),
+                      p[kRsProfJoinWait] * usPerTick, p[kRsProfJoinBusy] * usPerTick};
+    for (int m = 0; m < M; m++) v[m].push_back(vals[m]);
+  }
+  char line[2048];
+  int n = snprintf(line, sizeof(line), "RSHIERPROF rank=%d bytes=%zu blocks=%d launch=%llu", comm->rank, totalBytes,
+                   nBlocks, (unsigned long long)launches);
+  for (int m = 0; m < M; m++) {
+    std::sort(v[m].begin(), v[m].end());
+    n += snprintf(line + n, sizeof(line) - n, " %s=%.1f/%.1f", names[m], v[m][v[m].size() / 2], v[m].back());
+  }
+  fprintf(stderr, "%s\n", line);
+}
 
 // Where the hierarchical ReduceScatter keeps its flags and slots: a region at the top of every rank's DDA
 // scratch, below which the staged input goes. Per block of the kernel, a row of ready/credit flags, then
@@ -139,18 +204,25 @@ static ncclResult_t ncclReduceScatterDdaFabricHierTyped(const void* sendbuff, vo
 
   INFO(NCCL_COLL,
        "DDA fabric ReduceScatter: launching hierarchical kernel: nRanks=%d recvcount=%zu scaleIn=%d groups=%d "
-       "grid=%d block=%d chunk=%u first=%u slotSets=%d stage=%d",
-       nRanks, recvcount, l.scaleIn, l.nGroups, nBlocks, nThreads, chunkBytes, firstBytes, l.slotSets, stage);
+       "grid=%d block=%d chunk=%u first=%u slotSets=%d stage=%d last=%lld join=%lld push=%lld/%lld",
+       nRanks, recvcount, l.scaleIn, l.nGroups, nBlocks, nThreads, chunkBytes, firstBytes, l.slotSets, stage,
+       (long long)rcclParamDdaRsHierLastBytes(), (long long)rcclParamDdaRsHierJoinLast(),
+       (long long)rcclParamDdaRsHierPush(), (long long)rcclParamDdaRsHierPushParity());
 
   const hipEvent_t stopEvent = rcclTakeAddonStopEvent(comm);
   constexpr int kNarrow = dda::common::kDdaRsHierThreads, kMid = dda::common::kDdaRsHierMidThreads,
                 kWide = dda::common::kDdaRsHierMaxThreads;
-#define DDA_RS_HIER_PICK(S)                                                                                         \
-  (nThreads <= kNarrow ? dda::common::ddaReduceScatterFabricHier<T, S, kNarrow> :                                  \
-   nThreads <= kMid    ? dda::common::ddaReduceScatterFabricHier<T, S, kMid> :                                     \
-                         dda::common::ddaReduceScatterFabricHier<T, S, kWide>)
-  auto kernel = l.scaleIn == 2 ? DDA_RS_HIER_PICK(2) : DDA_RS_HIER_PICK(0);
+  const bool prof = rcclParamDdaRsHierProf() != 0;
+#define DDA_RS_HIER_PICK(S, P)                                                                                      \
+  (nThreads <= kNarrow ? dda::common::ddaReduceScatterFabricHier<T, S, kNarrow, P> :                               \
+   nThreads <= kMid    ? dda::common::ddaReduceScatterFabricHier<T, S, kMid, P> :                                  \
+                         dda::common::ddaReduceScatterFabricHier<T, S, kWide, P>)
+  auto kernel = l.scaleIn == 2 ? (prof ? DDA_RS_HIER_PICK(2, true) : DDA_RS_HIER_PICK(2, false)) :
+                                 (prof ? DDA_RS_HIER_PICK(0, true) : DDA_RS_HIER_PICK(0, false));
 #undef DDA_RS_HIER_PICK
+  uint64_t* profBuf = prof ? ddaRsHierProfBuffer() : nullptr;
+  const uint32_t lastBytes = uint32_t(std::max<int64_t>(rcclParamDdaRsHierLastBytes(), 0) & ~int64_t(1023));
+  const int joinWarps = int(std::min<int64_t>(std::max<int64_t>(rcclParamDdaRsHierJoinLast(), 0), 32));
   // The scratch table goes in twice, once per kernel role (see the kernel).
   T* const* inPeers = reinterpret_cast<T* const*>(comm->ddaPeerPtrsDev);
   char* const* regions = reinterpret_cast<char* const*>(comm->ddaPeerPtrsDev);
@@ -158,8 +230,10 @@ static ncclResult_t ncclReduceScatterDdaFabricHierTyped(const void* sendbuff, vo
                         /*startEvent=*/nullptr, stopEvent, /*flags=*/0, inPeers, regions,
                         static_cast<const T*>(sendbuff), static_cast<T*>(recvbuff), recvcount, comm->rank, l.scaleIn,
                         l.nGroups, chunkBytes, firstBytes, l.slotSets, l.flagsOffset, l.slotsOffset, aligned, stage,
-                        barrierHost,
-                        dda::common::DdaKernelParams{comm->abortFlagDev});
+                        barrierHost, dda::common::DdaKernelParams{comm->abortFlagDev}, profBuf, lastBytes, joinWarps,
+                        stage == dda::common::kDdaRsHierStageOverlap ? int(rcclParamDdaRsHierPush() & 3) : 0,
+                        int(std::min<int64_t>(std::max<int64_t>(rcclParamDdaRsHierPushParity(), 0), 2)));
+  if (prof) ddaRsHierProfDump(comm, profBuf, nBlocks, nRanks * recvBytes, stream);
   CUDACHECK(cudaGetLastError());
   return ncclSuccess;
 }
