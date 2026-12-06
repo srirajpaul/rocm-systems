@@ -72,15 +72,10 @@ struct DdaRsHierGeom {
   size_t nAllElts;
   // Our package's copies of the input, copy 0 our own: sendbuff for us, staged scratch for the others.
   // Held in registers when the package size is known, since stores through the slots would otherwise
-  // make every source pointer reload from the peer table. EXPERIMENT: a round reads the others' copies from
-  // their scratch (pulled) or from ours, where they pushed them; useRound picks.
+  // make every source pointer reload from the peer table.
   T* copies[ScaleIn > 0 ? ScaleIn : 1];
-  T* pulled[ScaleIn > 0 ? ScaleIn : 1];
-  T* pushed[ScaleIn > 0 ? ScaleIn : 1];
   T* const* inPeers;
   T* selfIn;
-  bool pushedNow = false;
-  int pushParity = 0; // which package ranks push: 0 all, 1 place 0 only, 2 place 1 only
 
   __device__ DdaRsHierGeom(T* const* inPeers_, const T* selfIn_, int rank_, int scaleIn_, int nGroups_,
                            size_t nAllElts_)
@@ -90,42 +85,8 @@ struct DdaRsHierGeom {
     upRank = rank / scaleIn;
     if constexpr (ScaleIn > 0) {
 #pragma unroll
-      for (int i = 0; i < ScaleIn; i++) {
-        pulled[i] = i == 0 ? selfIn : inPeers[copyRank(i)];
-        pushed[i] = i == 0 ? selfIn : pushedCopy(i);
-        copies[i] = pulled[i];
-      }
+      for (int i = 0; i < ScaleIn; i++) copies[i] = i == 0 ? selfIn : inPeers[copyRank(i)];
     }
-  }
-
-  // Sets which package ranks push, and where their pushed copies sit in our scratch accordingly.
-  __device__ __forceinline__ void setPushParity(int parity) {
-    pushParity = parity;
-    if constexpr (ScaleIn > 0) {
-#pragma unroll
-      for (int i = 1; i < ScaleIn; i++) pushed[i] = pushedCopy(i);
-    }
-  }
-  // Whether the package rank at place inR pushes its staged rounds into its readers' scratch.
-  __device__ __forceinline__ bool pushes(int inR) const {
-    return pushParity == 0 || (pushParity == 1 && inR == 0) || (pushParity == 2 && inR == 1);
-  }
-  // Copy i as pushed into our scratch. When every package rank pushes, block w of it sits at block
-  // w - inRank + inRank(copyRank(i)), so it keeps sendbuff's stride (the base can point below our scratch;
-  // every block read through it does not). When only some push, at block w itself: the blocks we stage locally
-  // for our readers are the others, so the two never overlap.
-  __device__ __forceinline__ T* pushedCopy(int i) const {
-    return inPeers[rank] + (pushParity == 0 ? ptrdiff_t(copyRank(i) - rank) * ptrdiff_t(nAllElts) : 0);
-  }
-  // Reads the others' copies of the next round from our scratch where they pushed it, else from theirs.
-  __device__ __forceinline__ void useRound(bool roundPushed) {
-    if constexpr (ScaleIn > 0) {
-#pragma unroll
-      for (int i = 1; i < ScaleIn; i++) {
-        copies[i] = roundPushed && pushes(copyRank(i) % scaleIn) ? pushed[i] : pulled[i];
-      }
-    }
-    pushedNow = roundPushed;
   }
 
   // World rank of the package rank i places up from ours, so copy 0 is our own.
@@ -136,7 +97,7 @@ struct DdaRsHierGeom {
   }
   __device__ __forceinline__ T* copy(int i) const {
     if constexpr (ScaleIn > 0) return copies[i];
-    return i == 0 ? selfIn : pushedNow && pushes(copyRank(i) % scaleIn) ? pushedCopy(i) : inPeers[copyRank(i)];
+    return i == 0 ? selfIn : inPeers[copyRank(i)];
   }
   // Rank of scaleUp s + 1 places up from ours: where our s-th send goes, and whose credits we wait on.
   __device__ __forceinline__ int peerUp(int s) const {
@@ -170,23 +131,17 @@ __device__ __forceinline__ uint64_t* ddaRsHierFlagRow(char* const* scratch, size
 // differs from ours) from sendbuff into our scratch, with threads tid of nThreads. Only this block's namesakes
 // read the range. Each thread keeps Unroll strided 16-byte lines of one block in flight: one at a time, the
 // copy is latency-bound.
-// EXPERIMENT: with push, block r goes straight into the scratch of the package peer that reads it, where its
-// rounds read it locally: at block r - inRank(r) + inRank when every package rank pushes (shiftPushed), else at
-// block r (see DdaRsHierGeom::pushedCopy).
 template <typename T>
-__device__ __forceinline__ void ddaRsHierStageRange(T* const* scratch, const T* sendbuff, size_t nElts, size_t lo,
-                                                    size_t hi, int rank, int scaleIn, int nRanks, bool push,
-                                                    bool shiftPushed, bool aligned, int tid, int nThreads) {
+__device__ __forceinline__ void ddaRsHierStageRange(T* scratch, const T* sendbuff, size_t nElts, size_t lo, size_t hi,
+                                                    int rank, int scaleIn, int nRanks, bool aligned, int tid,
+                                                    int nThreads) {
   constexpr int EltsPerPack = 16 / sizeof(T);
   constexpr int Unroll = 4;
   const int inRank = rank % scaleIn;
-  const int pkg0 = rank - inRank;
 #pragma unroll 1
   for (int r = 0; r < nRanks; r++) {
-    const int rIn = r % scaleIn;
-    if (rIn == inRank) continue;
-    T* dst = push ? scratch[pkg0 + rIn] + size_t(shiftPushed ? r - rIn + inRank : r) * nElts :
-                    scratch[rank] + size_t(r) * nElts;
+    if (r % scaleIn == inRank) continue;
+    T* dst = scratch + r * nElts;
     const T* src = sendbuff + r * nElts;
     size_t done = lo;
     if (aligned) {
@@ -262,33 +217,11 @@ __device__ void ddaRsHierFinish(DdaRsHierGeom<T, ScaleIn> const& g, Red red, ncc
     /*srcPtrCommonMask=*/aligned ? 15u : 0u, /*getSrcPtrMasked=*/[&] __device__(int) -> unsigned { return 0u; });
 }
 
-// EXPERIMENT (not for commit): per-block profile words the kernel writes when Prof is on, in wall_clock64
-// ticks except kRsProfRounds.
-enum DdaRsHierProfWord : int {
-  kRsProfStart = 0,     // kernel start (thread 0)
-  kRsProfOpen,          // after the up-front copy and the opening barrier, if any (thread 0)
-  kRsProfSendEnd,       // sender lead leaves its round loop
-  kRsProfFinishEnd,     // finisher lead is done with its last round (after the join, if any)
-  kRsProfStageEnd,      // staging lead leaves its loop
-  kRsProfClose,         // after the closing barrier (thread 0)
-  kRsProfCreditWait,    // sender lead: total wait for credits
-  kRsProfSendStaged,    // sender lead: total wait for staged counts
-  kRsProfSendBusy,      // sender lead: reduceBatch plus role syncs
-  kRsProfReadyWait,     // finisher lead: total wait for ready (rounds it finishes alone)
-  kRsProfFinishStaged,  // finisher lead: total wait for staged counts
-  kRsProfFinishBusy,    // finisher lead: reduceBatch plus role syncs
-  kRsProfStageBusy,     // staging lead: copies plus role syncs
-  kRsProfRounds,        // rounds
-  kRsProfJoinWait,      // join lead: wait for the last round's ready and staged counts, plus the join's first sync
-  kRsProfJoinBusy,      // join lead: the last round's reduceBatch plus syncs
-  kRsProfWords = 16,
-};
-
 // Two-level ReduceScatter: LD within a package, ST one partial sum per other package, so a block crosses
 // packages once. Sender and finisher warps run concurrently, handing off through double-buffered slots
 // with ready and credit flags. Every rank launches the same grid, and block b handles the same element
 // range of every rank's block, so a block only meets its namesakes on the other ranks.
-template <typename T, int ScaleIn, int MaxThreads, bool Prof>
+template <typename T, int ScaleIn, int MaxThreads>
 __global__ __launch_bounds__(MaxThreads) void ddaReduceScatterFabricHier(
   // Every rank's scratch: its staged input from 0, its flags at flagsOffset, its slots at slotsOffset. inPeers
   // and regions are the same read-only table, passed twice: each __restrict__ table keeps its loads from being
@@ -297,19 +230,12 @@ __global__ __launch_bounds__(MaxThreads) void ddaReduceScatterFabricHier(
   int rank, int scaleIn, int nGroups,
   // Rounds are chunkBytes, except the first, which is firstBytes (at most chunkBytes).
   uint32_t chunkBytes, uint32_t firstBytes, int slotSets, size_t flagsOffset, size_t slotsOffset, bool aligned,
-  int stage, FabricGpuBarrier barrier, DdaKernelParams params,
-  // EXPERIMENT: profile words, a last round of lastBytes (0 = none) and joinWarps extra warps finishing it.
-  uint64_t* prof, uint32_t lastBytes, int joinWarps, int push, int pushParity) {
+  int stage, FabricGpuBarrier barrier, DdaKernelParams params) {
   using Acc = typename ncclSymkAccumType<FuncSum, T, /*nvls=*/false>::Type;
   FuncSum<Acc> red(0);
-  uint64_t tStart = 0;
-  if constexpr (Prof) tStart = wall_clock64();
   size_t const RoundElts = chunkBytes / sizeof(T);
   size_t const FirstElts = firstBytes / sizeof(T);
-  size_t const LastElts = min(size_t(lastBytes), size_t(chunkBytes)) / sizeof(T);
   DdaRsHierGeom<T, ScaleIn> g(inPeers, selfIn, rank, scaleIn, nGroups, nElts);
-  g.setPushParity(pushParity);
-  bool const myPush = push != 0 && g.pushes(g.inRank);
 
   int nPeers = nGroups - 1;
   uint64_t* flags = ddaRsHierFlagRow(regions, flagsOffset, nGroups, g.scaleIn, rank);
@@ -340,34 +266,13 @@ __global__ __launch_bounds__(MaxThreads) void ddaReduceScatterFabricHier(
   size_t lo = min(blockIdx.x * cellsPerBlock * cellElts, nElts);
   size_t const hi = min(lo + cellsPerBlock * cellElts, nElts);
 
-  // Where each round ends; every role and every rank computes the same rounds. Round 0 is FirstElts, the rest
-  // RoundElts, except that (EXPERIMENT) the last LastElts of the range may be a round of their own.
-  size_t const lastLo = LastElts && hi - lo > FirstElts + LastElts ? hi - LastElts : hi;
-  auto roundEnd = [&](size_t at, uint64_t r) -> size_t {
-    size_t end = at + (r == 0 ? FirstElts : RoundElts);
-    if (at < lastLo) end = min(end, lastLo);
-    return min(end, hi);
-  };
-  uint64_t nRounds = 0;
-  size_t lastStart = lo;
-  for (size_t at = lo; at < hi; nRounds++) {
-    lastStart = at;
-    at = roundEnd(at, nRounds);
-  }
-  // EXPERIMENT: the last round may be finished by the finishers plus joinWarps more, first copy warps, then
-  // senders; one contiguous span, so it syncs on one named barrier.
-  int const nStageWarps = blockDim.x / WARP_SIZE - nWarps;
-  int const joinUp = min(joinWarps, nStageWarps), joinDown = min(joinWarps - joinUp, nSendWarps);
-  int const join0 = nSendWarps - joinDown, joinN = nWarps - nSendWarps + joinUp + joinDown;
-  bool const joinLast = joinWarps > 0 && nRounds > 0;
-
   // With staging overlapped, every warp copies round 0, the staging warps copy the rest, and their counts
   // publish every round, round 0 included: they raise it after the block-wide sync that follows this copy.
   bool const overlap = stage == kDdaRsHierStageOverlap;
-  size_t const firstHi = overlap && lo < hi ? roundEnd(lo, 0) : hi;
+  size_t const firstHi = overlap ? min(lo + FirstElts, hi) : hi;
   if (stage != kDdaRsHierStageHost) {
-    ddaRsHierStageRange(inPeers, selfIn, nElts, lo, firstHi, rank, g.scaleIn, g.scaleIn * nGroups,
-                        myPush && (push & 1), pushParity == 0, aligned, threadIdx.x, blockDim.x);
+    ddaRsHierStageRange(inPeers[rank], selfIn, nElts, lo, firstHi, rank, g.scaleIn, g.scaleIn * nGroups, aligned,
+                        threadIdx.x, blockDim.x);
   }
   ncclCoopNamedBarrierInit();
   // Every rank's staged input is in its scratch, and no peer still reads the slots this launch's first
@@ -375,23 +280,16 @@ __global__ __launch_bounds__(MaxThreads) void ddaReduceScatterFabricHier(
   // to the second, so the opening barrier would only cost a round trip.
   if (!overlap) barrier.syncOnSameBlockIdx<true /* hasPreviousMemAccess */, true /* hasSubsequentMemAccess */>();
 
-  // EXPERIMENT: lead-thread timers; only meaningful in each role's thread 0.
-  uint64_t tOpen = 0, tWaitA = 0, tWaitB = 0, tBusy = 0, t0 = 0;
-  if constexpr (Prof) tOpen = wall_clock64();
-  bool const lead = role.thread_rank() == 0;
-
   uint64_t round = 0;
   if (stager) {
     // Stage each round past what every warp copied, telling each other rank of our package after each one;
     // it reads them from us.
 #pragma unroll 1
-    for (size_t end; lo < hi; lo = end, round++) {
-      end = roundEnd(lo, round);
-      if constexpr (Prof) t0 = wall_clock64();
-      size_t const from = max(lo, firstHi), to = end;
+    for (; lo < hi; lo += round == 0 ? FirstElts : RoundElts, round++) {
+      size_t const from = max(lo, firstHi), to = min(lo + (round == 0 ? FirstElts : RoundElts), hi);
       if (from < to) {
-        ddaRsHierStageRange(inPeers, selfIn, nElts, from, to, rank, g.scaleIn, g.scaleIn * nGroups,
-                            myPush && (push & 2), pushParity == 0, aligned, role.thread_rank(), role.size());
+        ddaRsHierStageRange(inPeers[rank], selfIn, nElts, from, to, rank, g.scaleIn, g.scaleIn * nGroups, aligned,
+                            role.thread_rank(), role.size());
       }
       role.sync();
       if (role.thread_rank() == 0) {
@@ -404,44 +302,25 @@ __global__ __launch_bounds__(MaxThreads) void ddaReduceScatterFabricHier(
             .store(seq + round + 1, cuda::memory_order_relaxed);
         }
       }
-      if constexpr (Prof) tBusy += wall_clock64() - t0;
-    }
-    if constexpr (Prof) {
-      if (lead) {
-        uint64_t* p = prof + blockIdx.x * kRsProfWords;
-        p[kRsProfStageEnd] = wall_clock64();
-        p[kRsProfStageBusy] = tBusy;
-      }
     }
     lo = hi;
   }
   bool const waitStaged = overlap;
 #pragma unroll 1
-  for (size_t end; lo < hi; lo = end, round++) {
-    end = roundEnd(lo, round);
-    int n = int(end - lo);
-    g.useRound((push & (round == 0 ? 1 : 2)) != 0);
+  for (; lo < hi; lo += round == 0 ? FirstElts : RoundElts, round++) {
+    int n = int(min(round == 0 ? FirstElts : RoundElts, hi - lo));
     if (sender) {
       // The slots for this launch's first slotSets rounds are free (see the opening barrier). After that, a
       // round's slots last held the round slotSets back, which each owner credits once it has read it.
       if (round >= uint64_t(slotSets) || waitStaged) {
         if (role.thread_rank() == 0) {
-          if constexpr (Prof) t0 = wall_clock64();
           if (round >= uint64_t(slotSets)) ddaRsHierWaitFlags(params, credit, nPeers, seq + round - slotSets + 1);
-          if constexpr (Prof) {
-            uint64_t t1 = wall_clock64();
-            tWaitA += t1 - t0;
-            t0 = t1;
-          }
           if (waitStaged) ddaRsHierWaitFlags(params, staged, g.scaleIn - 1, seq + round + 1);
-          if constexpr (Prof) tWaitB += wall_clock64() - t0;
         }
         role.sync();
       }
-      if constexpr (Prof) t0 = wall_clock64();
       ddaRsHierSend(g, red, role, regions, slotsOffset, lo, round, n, chunkBytes, aligned, slotSets);
       role.sync();
-      if constexpr (Prof) tBusy += wall_clock64() - t0;
       if (role.thread_rank() == 0) {
         cuda::atomic_thread_fence(cuda::memory_order_release, cuda::thread_scope_system);
 #pragma unroll 1
@@ -450,24 +329,15 @@ __global__ __launch_bounds__(MaxThreads) void ddaReduceScatterFabricHier(
           cuda::atomic_ref<uint64_t>(row[s]).store(seq + round + 1, cuda::memory_order_relaxed);
         }
       }
-    } else if (!(joinLast && end == hi)) {
+    } else {
       char const* slots = ddaRsHierSlots(regions, slotsOffset, nGroups, rank, round, chunkBytes, slotSets);
       if (role.thread_rank() == 0) {
-        if constexpr (Prof) t0 = wall_clock64();
         ddaRsHierWaitFlags(params, ready, nPeers, seq + round + 1);
-        if constexpr (Prof) {
-          uint64_t t1 = wall_clock64();
-          tWaitA += t1 - t0;
-          t0 = t1;
-        }
         if (waitStaged) ddaRsHierWaitFlags(params, staged, g.scaleIn - 1, seq + round + 1);
-        if constexpr (Prof) tWaitB += wall_clock64() - t0;
       }
       role.sync();
-      if constexpr (Prof) t0 = wall_clock64();
       ddaRsHierFinish(g, red, role, slots, output, lo, n, chunkBytes, aligned);
       role.sync();
-      if constexpr (Prof) tBusy += wall_clock64() - t0;
       if (role.thread_rank() == 0) {
         cuda::atomic_thread_fence(cuda::memory_order_release, cuda::thread_scope_system);
 #pragma unroll 1
@@ -478,70 +348,10 @@ __global__ __launch_bounds__(MaxThreads) void ddaReduceScatterFabricHier(
       }
     }
   }
-  if constexpr (Prof) {
-    if (!stager && lead) {
-      uint64_t* p = prof + blockIdx.x * kRsProfWords;
-      if (sender) {
-        p[kRsProfSendEnd] = wall_clock64();
-        p[kRsProfCreditWait] = tWaitA;
-        p[kRsProfSendStaged] = tWaitB;
-        p[kRsProfSendBusy] = tBusy;
-        p[kRsProfRounds] = round;
-      } else {
-        p[kRsProfReadyWait] = tWaitA;
-        p[kRsProfFinishStaged] = tWaitB;
-        p[kRsProfFinishBusy] = tBusy;
-      }
-    }
-  }
-
-  // EXPERIMENT: the last round, finished by the finishers and the warps that join them, once each is done with
-  // its own rounds. Its ready and staged counts are waited for as the finishers would.
-  if (joinLast && warp >= join0 && warp < join0 + joinN) {
-    ncclCoopWarpSpan join(join0, joinN, 3);
-    uint64_t const last = nRounds - 1;
-    g.useRound((push & (last == 0 ? 1 : 2)) != 0);
-    char const* slots = ddaRsHierSlots(regions, slotsOffset, nGroups, rank, last, chunkBytes, slotSets);
-    if constexpr (Prof) t0 = wall_clock64();
-    if (join.thread_rank() == 0) {
-      ddaRsHierWaitFlags(params, ready, nPeers, seq + last + 1);
-      if (waitStaged) ddaRsHierWaitFlags(params, staged, g.scaleIn - 1, seq + last + 1);
-    }
-    join.sync();
-    uint64_t tJoin = 0;
-    if constexpr (Prof) tJoin = wall_clock64();
-    ddaRsHierFinish(g, red, join, slots, output, lastStart, int(hi - lastStart), chunkBytes, aligned);
-    join.sync();
-    if (join.thread_rank() == 0) {
-      cuda::atomic_thread_fence(cuda::memory_order_release, cuda::thread_scope_system);
-#pragma unroll 1
-      for (int s = 0; s < nPeers; s++) {
-        uint64_t* row = ddaRsHierFlagRow(regions, flagsOffset, nGroups, g.scaleIn, g.upWorld(g.peerDown(s)));
-        cuda::atomic_ref<uint64_t>(row[nGroups + s]).store(seq + last + 1, cuda::memory_order_relaxed);
-      }
-      if constexpr (Prof) {
-        uint64_t* p = prof + blockIdx.x * kRsProfWords;
-        uint64_t t2 = wall_clock64();
-        p[kRsProfJoinWait] = tJoin - t0;
-        p[kRsProfJoinBusy] = t2 - tJoin;
-      }
-    }
-  }
-  if constexpr (Prof) {
-    if (!stager && !sender && lead) prof[blockIdx.x * kRsProfWords + kRsProfFinishEnd] = wall_clock64();
-  }
-  if (threadIdx.x == 0) flags[nPeers] = seq + nRounds;
+  if (threadIdx.x == 0) flags[nPeers] = seq + round;
 
   // No rank leaves, and no next launch restages scratch, while a package peer still reads it.
   barrier.syncOnSameBlockIdx<true /* hasPreviousMemAccess */, false /* hasSubsequentMemAccess */>();
-  if constexpr (Prof) {
-    if (threadIdx.x == 0) {
-      uint64_t* p = prof + blockIdx.x * kRsProfWords;
-      p[kRsProfStart] = tStart;
-      p[kRsProfOpen] = tOpen;
-      p[kRsProfClose] = wall_clock64();
-    }
-  }
 }
 
 } // namespace dda::common
