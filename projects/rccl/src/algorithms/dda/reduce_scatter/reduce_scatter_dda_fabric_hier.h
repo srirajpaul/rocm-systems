@@ -36,6 +36,11 @@ constexpr int kDdaRsHierSmallRoundGroups = 8;
 constexpr uint32_t kDdaRsHierSmallRoundBytes = 32 << 10;
 constexpr int kDdaRsHierFirstRoundGroups = 16;
 constexpr uint32_t kDdaRsHierFirstRoundBytes = 8 << 10;
+// Slot sets per block. Two let senders store a round while the owners still read the one before; from
+// kDdaRsHierDeepSlotGroups packages the small rounds make senders wait on the owners' credits, so they get more.
+constexpr int kDdaRsHierSlotSets = 2;
+constexpr int kDdaRsHierDeepSlotGroups = 16;
+constexpr int kDdaRsHierDeepSlotSets = 4;
 
 // Words in a block's row of flags: the symmetric kernel's ready counts, round count and credit counts, then
 // one staging count from each other rank of our package (how many rounds of its input it has staged).
@@ -108,12 +113,12 @@ struct DdaRsHierGeom {
   __device__ __forceinline__ int upWorld(int p) const { return p * scaleIn + inRank; }
 };
 
-// This block's slots for a round on the given world rank, one per other package. Rounds alternate
-// between two sets so senders can store a round while the owners' finishers still read the one before.
+// This block's slots for a round on the given world rank, one per other package. Rounds rotate through
+// slotSets sets so senders can store a round while the owners' finishers still read earlier ones.
 __device__ __forceinline__ char* ddaRsHierSlots(char* const* scratch, size_t slotsOffset, int nGroups, int peerWorld,
-                                                uint64_t round, size_t chunkBytes) {
+                                                uint64_t round, size_t chunkBytes, int slotSets) {
   size_t roundBytes = size_t(nGroups - 1) * chunkBytes;
-  return scratch[peerWorld] + slotsOffset + (2 * blockIdx.x + (round & 1)) * roundBytes;
+  return scratch[peerWorld] + slotsOffset + (size_t(slotSets) * blockIdx.x + round % uint64_t(slotSets)) * roundBytes;
 }
 
 // This block's row of flags on the given world rank.
@@ -180,12 +185,13 @@ __device__ __forceinline__ void ddaRsHierWaitFlags(DdaKernelParams params, uint6
 template <typename T, int ScaleIn, typename Red>
 __device__ void ddaRsHierSend(DdaRsHierGeom<T, ScaleIn> const& g, Red red, ncclCoopWarpSpan role,
                               char* const* regions, size_t slotsOffset, size_t lo, uint64_t round, int nElts,
-                              size_t chunkBytes, bool aligned) {
+                              size_t chunkBytes, bool aligned, int slotSets) {
   reduceBatch</*PostOp=*/false, DdaRsHierBatchMode>(
     role, /*inPlace=*/false, /*nBatch=*/g.nGroups - 1, nElts, GMemApertureTag(), /*dstAlignMin=*/16,
     /*getDst=*/
     [&] __device__(int s) -> T* {
-      return (T*)(ddaRsHierSlots(regions, slotsOffset, g.nGroups, g.upWorld(g.peerUp(s)), round, chunkBytes) +
+      return (T*)(ddaRsHierSlots(regions, slotsOffset, g.nGroups, g.upWorld(g.peerUp(s)), round, chunkBytes,
+                                 slotSets) +
                   s * chunkBytes);
     },
     red, /*nSrcs=*/g.scaleIn,
@@ -223,8 +229,8 @@ __global__ __launch_bounds__(MaxThreads) void ddaReduceScatterFabricHier(
   T* const* __restrict__ inPeers, char* const* __restrict__ regions, const T* selfIn, T* output, size_t nElts,
   int rank, int scaleIn, int nGroups,
   // Rounds are chunkBytes, except the first, which is firstBytes (at most chunkBytes).
-  uint32_t chunkBytes, uint32_t firstBytes, size_t flagsOffset, size_t slotsOffset, bool aligned, int stage,
-  FabricGpuBarrier barrier, DdaKernelParams params) {
+  uint32_t chunkBytes, uint32_t firstBytes, int slotSets, size_t flagsOffset, size_t slotsOffset, bool aligned,
+  int stage, FabricGpuBarrier barrier, DdaKernelParams params) {
   using Acc = typename ncclSymkAccumType<FuncSum, T, /*nvls=*/false>::Type;
   FuncSum<Acc> red(0);
   size_t const RoundElts = chunkBytes / sizeof(T);
@@ -304,16 +310,16 @@ __global__ __launch_bounds__(MaxThreads) void ddaReduceScatterFabricHier(
   for (; lo < hi; lo += round == 0 ? FirstElts : RoundElts, round++) {
     int n = int(min(round == 0 ? FirstElts : RoundElts, hi - lo));
     if (sender) {
-      // The slots for this launch's first two rounds are free (see the opening barrier). After that, a
-      // round's slots last held the round two back, which each owner credits once it has read it.
-      if (round >= 2 || waitStaged) {
+      // The slots for this launch's first slotSets rounds are free (see the opening barrier). After that, a
+      // round's slots last held the round slotSets back, which each owner credits once it has read it.
+      if (round >= uint64_t(slotSets) || waitStaged) {
         if (role.thread_rank() == 0) {
-          if (round >= 2) ddaRsHierWaitFlags(params, credit, nPeers, seq + round - 1);
+          if (round >= uint64_t(slotSets)) ddaRsHierWaitFlags(params, credit, nPeers, seq + round - slotSets + 1);
           if (waitStaged) ddaRsHierWaitFlags(params, staged, g.scaleIn - 1, seq + round + 1);
         }
         role.sync();
       }
-      ddaRsHierSend(g, red, role, regions, slotsOffset, lo, round, n, chunkBytes, aligned);
+      ddaRsHierSend(g, red, role, regions, slotsOffset, lo, round, n, chunkBytes, aligned, slotSets);
       role.sync();
       if (role.thread_rank() == 0) {
         cuda::atomic_thread_fence(cuda::memory_order_release, cuda::thread_scope_system);
@@ -324,7 +330,7 @@ __global__ __launch_bounds__(MaxThreads) void ddaReduceScatterFabricHier(
         }
       }
     } else {
-      char const* slots = ddaRsHierSlots(regions, slotsOffset, nGroups, rank, round, chunkBytes);
+      char const* slots = ddaRsHierSlots(regions, slotsOffset, nGroups, rank, round, chunkBytes, slotSets);
       if (role.thread_rank() == 0) {
         ddaRsHierWaitFlags(params, ready, nPeers, seq + round + 1);
         if (waitStaged) ddaRsHierWaitFlags(params, staged, g.scaleIn - 1, seq + round + 1);
