@@ -29,6 +29,13 @@ constexpr int kDdaRsHierMidThreads = 512;
 constexpr int kDdaRsHierMaxThreads = 768;
 // Threads per warp on gfx1250, for the host to size the extra warps.
 constexpr int kDdaRsHierWarpThreads = 32;
+// Round sizes with many packages, where the senders are bound by the scale-up links and blocks get few rounds:
+// smaller rounds overlap the staging better, and from kDdaRsHierFirstRoundGroups packages a small first round,
+// which every warp stages before the rounds start, lets the senders start sooner.
+constexpr int kDdaRsHierSmallRoundGroups = 8;
+constexpr uint32_t kDdaRsHierSmallRoundBytes = 32 << 10;
+constexpr int kDdaRsHierFirstRoundGroups = 16;
+constexpr uint32_t kDdaRsHierFirstRoundBytes = 8 << 10;
 
 // Words in a block's row of flags: the symmetric kernel's ready counts, round count and credit counts, then
 // one staging count from each other rank of our package (how many rounds of its input it has staged).
@@ -215,11 +222,13 @@ __global__ __launch_bounds__(MaxThreads) void ddaReduceScatterFabricHier(
   // redone after every store through a slot pointer, which one shared table does not manage.
   T* const* __restrict__ inPeers, char* const* __restrict__ regions, const T* selfIn, T* output, size_t nElts,
   int rank, int scaleIn, int nGroups,
-  uint32_t chunkBytes, size_t flagsOffset, size_t slotsOffset, bool aligned, int stage, FabricGpuBarrier barrier,
-  DdaKernelParams params) {
+  // Rounds are chunkBytes, except the first, which is firstBytes (at most chunkBytes).
+  uint32_t chunkBytes, uint32_t firstBytes, size_t flagsOffset, size_t slotsOffset, bool aligned, int stage,
+  FabricGpuBarrier barrier, DdaKernelParams params) {
   using Acc = typename ncclSymkAccumType<FuncSum, T, /*nvls=*/false>::Type;
   FuncSum<Acc> red(0);
   size_t const RoundElts = chunkBytes / sizeof(T);
+  size_t const FirstElts = firstBytes / sizeof(T);
   DdaRsHierGeom<T, ScaleIn> g(inPeers, selfIn, rank, scaleIn, nGroups, nElts);
 
   int nPeers = nGroups - 1;
@@ -254,7 +263,7 @@ __global__ __launch_bounds__(MaxThreads) void ddaReduceScatterFabricHier(
   // With staging overlapped, every warp copies round 0, the staging warps copy the rest, and their counts
   // publish every round, round 0 included: they raise it after the block-wide sync that follows this copy.
   bool const overlap = stage == kDdaRsHierStageOverlap;
-  size_t const firstHi = overlap ? min(lo + RoundElts, hi) : hi;
+  size_t const firstHi = overlap ? min(lo + FirstElts, hi) : hi;
   if (stage != kDdaRsHierStageHost) {
     ddaRsHierStageRange(inPeers[rank], selfIn, nElts, lo, firstHi, rank, g.scaleIn, g.scaleIn * nGroups, aligned,
                         threadIdx.x, blockDim.x);
@@ -270,8 +279,8 @@ __global__ __launch_bounds__(MaxThreads) void ddaReduceScatterFabricHier(
     // Stage each round past what every warp copied, telling each other rank of our package after each one;
     // it reads them from us.
 #pragma unroll 1
-    for (; lo < hi; lo += RoundElts, round++) {
-      size_t const from = max(lo, firstHi), to = min(lo + RoundElts, hi);
+    for (; lo < hi; lo += round == 0 ? FirstElts : RoundElts, round++) {
+      size_t const from = max(lo, firstHi), to = min(lo + (round == 0 ? FirstElts : RoundElts), hi);
       if (from < to) {
         ddaRsHierStageRange(inPeers[rank], selfIn, nElts, from, to, rank, g.scaleIn, g.scaleIn * nGroups, aligned,
                             role.thread_rank(), role.size());
@@ -292,8 +301,8 @@ __global__ __launch_bounds__(MaxThreads) void ddaReduceScatterFabricHier(
   }
   bool const waitStaged = overlap;
 #pragma unroll 1
-  for (; lo < hi; lo += RoundElts, round++) {
-    int n = int(min(RoundElts, hi - lo));
+  for (; lo < hi; lo += round == 0 ? FirstElts : RoundElts, round++) {
+    int n = int(min(round == 0 ? FirstElts : RoundElts, hi - lo));
     if (sender) {
       // The slots for this launch's first two rounds are free (see the opening barrier). After that, a
       // round's slots last held the round two back, which each owner credits once it has read it.
