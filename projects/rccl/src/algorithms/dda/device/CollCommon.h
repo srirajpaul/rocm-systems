@@ -222,7 +222,7 @@ inline size_t divRoundUp(size_t a, size_t b) {
 }
 
 // Block width of the DDA Simple kernels (getGridAndBlockDims).
-constexpr uint32_t kDdaSimpleThreads = 128;
+constexpr uint32_t kDdaSimpleThreads = 512;
 
 // True if per-rank data fits in one CUDA block (512 threads, 16-byte loads per thread).
 // Same threshold as getGridAndBlockDims(). DDA AlltoAll uses it to choose in-kernel
