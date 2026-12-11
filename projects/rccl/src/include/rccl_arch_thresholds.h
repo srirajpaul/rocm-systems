@@ -230,6 +230,14 @@ struct rcclArchThresholds {
   // no pass through the slice loop. false = a slice a warp.
   bool rsDdaLL128PackSlices;
 
+  // DDA hierarchical LL128 ReduceScatter on partitioned cards: totals above rsDdaHierLL128MinBytes up to
+  // rsDdaHierLL128MaxBytes, or up to rsDdaHierLL128LargeCommMaxBytes from rsDdaHierLL128LargeCommMinRanks ranks
+  // (0 ranks = no large-comm cap). Max 0 = off.
+  size_t rsDdaHierLL128MinBytes;
+  size_t rsDdaHierLL128MaxBytes;
+  int rsDdaHierLL128LargeCommMinRanks;
+  size_t rsDdaHierLL128LargeCommMaxBytes;
+
   // Multi-node (nNodes > 1) AllReduce with 8 ranks per node runs Tree instead of Ring up to nRanks x this;
   // rcclUpdateCollectiveProtocol then picks the Tree protocol. 0 = keep the cost model's choice.
   size_t arTreeMaxPerRankMultiNode;
