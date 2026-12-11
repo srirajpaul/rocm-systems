@@ -77,6 +77,9 @@ uint32_t ncclSymkRsHierLaunchChunkSize(struct ncclComm* comm, size_t blockBytes)
   return g_symkRsHierLaunchChunkSize(comm, blockBytes);
 }
 
+// Only reached when ncclSymkHierAvailable says yes.
+int computeHierScaleInSize(struct ncclComm*) { return 0; }
+
 int ncclSymkAgHierMaxBlocksLimit() { return ncclSymkAgHierMaxBlocks; }
 size_t ncclSymkAgHierMaxChunkBytesLimit() { return ncclSymkAgHierMaxChunkBytes; }
 
