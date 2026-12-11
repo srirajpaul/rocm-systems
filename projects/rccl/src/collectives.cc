@@ -1372,6 +1372,14 @@ ncclResult_t ncclReduceScatter_impl(const void* sendbuff, void* recvbuff, size_t
     return rcclAddonLaunch(info, [&] {
       return ncclReduceScatterDdaFabricLL128(sendbuff, recvbuff, recvcount, datatype, op, comm, stream);
     });
+  case RCCL_DDA_FABRIC_HIER:
+    INFO(NCCL_COLL,
+         "ReduceScatter: taking DDA fabric hierarchical LL128 path: nRanks=%d nNodes=%d recvcount=%zu datatype=%d "
+         "bytes=%zu",
+         comm->nRanks, comm->nNodes, recvcount, (int)datatype, recvcount * ncclTypeSize(datatype));
+    return rcclAddonLaunch(info, [&] {
+      return ncclReduceScatterDdaFabricHierLL128(sendbuff, recvbuff, recvcount, datatype, op, comm, stream);
+    });
   case RCCL_DDA_FABRIC_VMM:
     INFO(NCCL_COLL,
          "ReduceScatter: taking DDA fabric (VMM) path: nRanks=%d nNodes=%d recvcount=%zu datatype=%d bytes=%zu",

@@ -3684,6 +3684,7 @@ static ncclResult_t ncclCommInitRankFunc(struct ncclAsyncJob* job_) {
   if (!job->parent && !job->isGrow) {
     if (ncclDdaUseFabricPath(comm)) {
       NCCLCHECKGOTO(ncclDdaFabricCommInit(comm), res, fail);
+      comm->ddaHierScaleIn = ncclSymkHierAvailable(comm) ? computeHierScaleInSize(comm) : 0;
     } else if (comm->nNodes == 1 && comm->nRanks == 8) {
       NCCLCHECKGOTO(ncclDdaIpcCommInit(comm), res, fail);
     }

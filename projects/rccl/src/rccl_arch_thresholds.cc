@@ -570,6 +570,11 @@ static const rcclArchThresholds rcclArchThresholds_gfx1250_dpx = {
                                                   // rank (DPX)
   .rsRingSimpleCappedMaxPerRank = 32ULL*1024*1024,// 128 channels beat 192 by 1.1-1.3x in (8M, 32M]
   .rsRingSimpleCappedChannels = 128,
+  // Hierarchical LL128 beats the default RS path from 4M at 8/16/64 ranks; default wins from 128M at 64 (DPX).
+  .rsDdaHierLL128MinBytes = 2ULL*1024*1024,
+  .rsDdaHierLL128MaxBytes = kThreshUnlimited,
+  .rsDdaHierLL128LargeCommMinRanks = 64,
+  .rsDdaHierLL128LargeCommMaxBytes = 64ULL*1024*1024,
   // CE-Scratch trails the DDA / Ring / Direct kernels it displaces between the DDA
   // ceiling and the scratch size (nRanks x 64 MiB) (AICOMRCCL-2876).
   .forceCeScratch = false,

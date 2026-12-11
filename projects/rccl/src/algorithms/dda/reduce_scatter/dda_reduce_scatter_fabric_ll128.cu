@@ -5,12 +5,15 @@
  * Reduce-scatter analogue of the LL128 one-shot launcher in
  * dda_all_reduce_fabric_ll.cu. Messages up to the peer-parallel cap take the
  * ddaReduceScatterFabricLL128PeerPar kernel (reduce_scatter_dda_fabric_ll128_peerpar.h),
- * larger ones the batched ddaReduceScatterFabricLL128 kernel (reduce_scatter_dda_fabric_ll128.h).
+ * larger ones the batched ddaReduceScatterFabricLL128 kernel (reduce_scatter_dda_fabric_ll128.h). On partitioned
+ * cards the selector may take the hierarchical kernel ddaReduceScatterFabricHierLL128 instead
+ * (reduce_scatter_dda_fabric_hier_ll128.h).
  * See LICENSE.txt for license information.
  ************************************************************************/
 
 #include "algorithms/dda/reduce_scatter/dda_reduce_scatter.h"
 
+#include "algorithms/dda/reduce_scatter/reduce_scatter_dda_fabric_hier_ll128.h"
 #include "algorithms/dda/reduce_scatter/reduce_scatter_dda_fabric_ll128.h"
 #include "algorithms/dda/reduce_scatter/reduce_scatter_dda_fabric_ll128_peerpar.h"
 #include "checks.h"
@@ -33,6 +36,9 @@
 RCCL_PARAM(DdaLL128RSThreads, "DDA_LL128_RS_THREADS", 0);
 // Largest message the peer-parallel kernel takes, overriding the arch table. 0 keeps the batched kernel at every size.
 RCCL_PARAM(DdaLL128RSPeerMaxBytes, "DDA_LL128_RS_PEER_MAX_BYTES", kDdaThresholdUnset);
+// Bytes of the DDA scratch the hierarchical kernel uses, both banks; 0 = all of it. Stands in for a per-protocol
+// scratch size.
+RCCL_PARAM(DdaRsHierLL128ScratchBytes, "DDA_RS_HIER_LL128_SCRATCH_BYTES", 0);
 
 namespace {
 
@@ -229,6 +235,103 @@ static ncclResult_t ncclReduceScatterDdaFabricLL128Typed(const void* sendbuff, v
   return ncclSuccess;
 }
 
+// The hierarchical kernel's block size: 3 push, 3 send and 2 finish warps.
+constexpr unsigned kDdaHierLL128RsThreads = 256;
+
+static inline size_t ddaHierLL128RsBankSize(const ncclComm* comm) {
+  const int64_t user = rcclParamDdaRsHierLL128ScratchBytes();
+  return ddaBankSize(user > 0 ? std::min((size_t)user, comm->ddaScratchBytes) : comm->ddaScratchBytes);
+}
+
+// Ring positions R a bank holds.
+static inline size_t ddaHierLL128RsRing(const ncclComm* comm) {
+  const int scaleIn = comm->ddaHierScaleIn;
+  return dda::common::ddaHierLL128RsRing(ddaHierLL128RsBankSize(comm), scaleIn, comm->nRanks / scaleIn);
+}
+
+struct DdaHierLL128RsGeom {
+  dim3 grid;
+  dim3 block;
+};
+
+// A valid DDA_LL128_RS_THREADS with a warp for each role fixes the block size. A block per slice up to the cap, so a
+// small shard's slices each get a CU; the role warps without a slice exit at once. When the slices wrap the ring, the
+// grid keeps at most a warp of the largest role per position: more would only wait for credits.
+static inline DdaHierLL128RsGeom ddaHierLL128RsGeom(const ncclComm* comm, size_t shardBytes) {
+  const size_t slices = ddaLL128Slices(shardBytes);
+  const size_t maxBlocks = (size_t)std::max(1, std::min(comm->ddaFabricMaxBlocks, comm->ddaLLEpochLen));
+  const int64_t user = rcclParamDdaLL128RSThreads();
+  const unsigned threads =
+    ddaLL128RsThreadsFit(user) && user >= 3 * kDdaLL128Warp ? (unsigned)user : kDdaHierLL128RsThreads;
+  const int nwarps = (int)(threads / (unsigned)kDdaLL128Warp);
+  const size_t pushWarps = (size_t)dda::common::ddaHierLL128RsPushWarps(nwarps);
+  const size_t finishWarps = (size_t)nwarps - 2 * pushWarps;
+  size_t blocks = std::min(slices, maxBlocks);
+  const size_t ring = ddaHierLL128RsRing(comm);
+  if (slices > ring) {
+    blocks = std::min(blocks, ring / std::max(pushWarps, finishWarps));
+  }
+  return {dim3((unsigned)std::max<size_t>(blocks, 1)), dim3(threads)};
+}
+
+template <typename T>
+static ncclResult_t ncclReduceScatterDdaFabricHierLL128Typed(const void* sendbuff, void* recvbuff, size_t recvcount,
+                                                             ncclComm* comm, cudaStream_t stream) {
+  const int scaleIn = comm->ddaHierScaleIn;
+  const int nGroups = comm->nRanks / scaleIn;
+  const size_t shardBytes = recvcount * sizeof(T);
+  const size_t slices = ddaLL128Slices(shardBytes);
+  const size_t bankSize = ddaHierLL128RsBankSize(comm);
+  const DdaHierLL128RsGeom geom = ddaHierLL128RsGeom(comm, shardBytes);
+
+  T** peers = reinterpret_cast<T**>(comm->ddaPeerPtrsDev);
+  uint32_t* epochDev = comm->ddaLLEpochDev;
+  const int epochLen = comm->ddaLLEpochLen;
+  const bool aligned = dda::common::ddaUserBuffers16ByteAligned(sendbuff, recvbuff);
+  INFO(NCCL_COLL,
+       "DDA fabric ReduceScatter hierarchical LL128: nRanks=%d scaleIn=%d shardBytes=%zu slices=%zu grid=%u block=%u "
+       "(bankSize=%zu, ring=%zu, aligned=%d)",
+       comm->nRanks, scaleIn, shardBytes, slices, geom.grid.x, geom.block.x, bankSize, ddaHierLL128RsRing(comm),
+       (int)aligned);
+
+  const dda::common::DdaKernelParams params{comm->abortFlagDev};
+  const hipEvent_t stopEvent = rcclTakeAddonStopEvent(comm);
+  const auto launch = [&](auto kernel) {
+    hipExtLaunchKernelGGL(kernel, geom.grid, geom.block, 0, stream, /*startEvent=*/nullptr, stopEvent, /*flags=*/0,
+                          peers, static_cast<T*>(recvbuff), static_cast<const T*>(sendbuff), shardBytes, comm->rank,
+                          scaleIn, nGroups, epochDev, epochLen, slices, bankSize, params);
+  };
+  const auto launchShape = [&](auto s, auto g) {
+    dda::common::ddaPickAligned(aligned, [&](auto a) {
+      launch(dda::common::ddaReduceScatterFabricHierLL128<T, decltype(s)::value, decltype(g)::value,
+                                                          decltype(a)::value>);
+    });
+  };
+  // DPX at 8, 16, 32 and 64 ranks unrolled; <0, 0> takes any other layout.
+  using two = std::integral_constant<int, 2>;
+  switch (scaleIn == 2 ? nGroups : 0) {
+  case 4:
+    launchShape(two{}, std::integral_constant<int, 4>{});
+    break;
+  case 8:
+    launchShape(two{}, std::integral_constant<int, 8>{});
+    break;
+  case 16:
+    launchShape(two{}, std::integral_constant<int, 16>{});
+    break;
+  case 32:
+    launchShape(two{}, std::integral_constant<int, 32>{});
+    break;
+  default:
+    launchShape(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{});
+    break;
+  }
+
+  CUDACHECK(cudaGetLastError());
+
+  return ncclSuccess;
+}
+
 } // namespace
 
 bool ncclReduceScatterDdaFabricLL128Eligible(ncclComm* comm, const void* sendbuff, void* recvbuff, size_t recvcount,
@@ -301,6 +404,51 @@ ncclResult_t ncclReduceScatterDdaFabricLL128(const void* sendbuff, void* recvbuf
     return ncclReduceScatterDdaFabricLL128Typed<dda::common::fp8e4m3>(sendbuff, recvbuff, recvcount, comm, stream);
   case ncclFloat8e5m2:
     return ncclReduceScatterDdaFabricLL128Typed<dda::common::fp8e5m2>(sendbuff, recvbuff, recvcount, comm, stream);
+  default:
+    return ncclInvalidArgument;
+  }
+}
+
+bool ncclReduceScatterDdaFabricHierLL128Eligible(ncclComm* comm, const void* sendbuff, void* recvbuff,
+                                                 size_t recvcount, ncclDataType_t datatype, ncclRedOp_t op) {
+  (void)sendbuff;
+  (void)recvbuff;
+  if (comm == nullptr || comm->ddaFabricMemHandler == nullptr || comm->ddaScratch == nullptr ||
+      comm->ddaPeerPtrsDev == nullptr || comm->ddaLLEpochDev == nullptr || comm->ddaLLEpochLen < 1) {
+    return false;
+  }
+  // Partitioned cards with a regular layout only.
+  if (comm->ddaHierScaleIn < 2 || comm->nRanks > dda::common::kDdaMaxNranks) {
+    return false;
+  }
+  if (recvcount == 0 || op != ncclSum) {
+    return false;
+  }
+  if (datatype != ncclFloat32 && datatype != ncclFloat16 && datatype != ncclBfloat16) {
+    return false;
+  }
+  // As the flat kernel: no LL128 line takes a partial 16B chunk.
+  if (recvcount * ncclTypeSize(datatype) % 16 != 0) {
+    return false;
+  }
+  return ddaHierLL128RsRing(comm) >= 1;
+}
+
+uint32_t ncclReduceScatterDdaFabricHierLL128Blocks(ncclComm* comm, size_t recvcount, ncclDataType_t datatype) {
+  return ddaHierLL128RsGeom(comm, recvcount * ncclTypeSize(datatype)).grid.x;
+}
+
+ncclResult_t ncclReduceScatterDdaFabricHierLL128(const void* sendbuff, void* recvbuff, size_t recvcount,
+                                                 ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm,
+                                                 cudaStream_t stream) {
+  (void)op;
+  switch (datatype) {
+  case ncclFloat32:
+    return ncclReduceScatterDdaFabricHierLL128Typed<float>(sendbuff, recvbuff, recvcount, comm, stream);
+  case ncclFloat16:
+    return ncclReduceScatterDdaFabricHierLL128Typed<half>(sendbuff, recvbuff, recvcount, comm, stream);
+  case ncclBfloat16:
+    return ncclReduceScatterDdaFabricHierLL128Typed<bf16>(sendbuff, recvbuff, recvcount, comm, stream);
   default:
     return ncclInvalidArgument;
   }
