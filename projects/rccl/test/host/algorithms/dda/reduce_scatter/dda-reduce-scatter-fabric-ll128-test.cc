@@ -6,7 +6,7 @@
 
 // Host-only microtests for src/algorithms/dda/reduce_scatter/dda_reduce_scatter_fabric_ll128.cu: eligibility against
 // the scratch bank's per-rank slot and the LL128 cap, the datatype dispatch, the peer-parallel and batched split, each
-// kernel's slice grid and its caps, and the launch.
+// kernel's slice grid and its caps, and the launch. Then the same for the hierarchical kernel.
 
 #include <gtest/gtest.h>
 
@@ -720,6 +720,167 @@ TEST_F(DdaReduceScatterFabricLL128Microtest, PollBatch_WalkVisitsEveryPeerOnceIn
   // The 4- and 8-rank instances cap the batch at their peer count.
   ExpectPollWalkCoversPeersInRankOrder<3>();
   ExpectPollWalkCoversPeersInRankOrder<7>();
+}
+
+// Hierarchical LL128 kernel: 8 ranks as 4 cards of 2 unless a test says otherwise.
+class DdaReduceScatterFabricHierLL128Microtest : public ::testing::Test {
+ protected:
+  // One ring position at 8 ranks: 7 slots (1 x 4 pushed shards and 3 partial sums) of a 2 KiB slice.
+  static constexpr size_t kPosBytes8 = 7 * 2048;
+
+  void SetUp() override {
+    g_hipGetLastError = [] { return hipSuccess; };
+    g_loadParam = [this](const char* env, int64_t deftVal) {
+      auto it = params_.find(env);
+      return it == params_.end() ? deftVal : it->second;
+    };
+    comm().rank = 7;
+    comm().ddaHierScaleIn = 2;
+    comm().ddaFabricMaxBlocks = 96;
+    comm().ddaLLEpochLen = 96;
+    comm().addonStopEvent = kStopEvent;
+  }
+
+  void TearDown() override {
+    ResetDdaCollSeams();
+    ResetHipFakes();
+    ResetNcclFakes();
+  }
+
+  ncclComm& comm() { return mock_.comm; }
+
+  // Scratch of two banks of `positions` ring positions at 8 ranks.
+  void SetRingPositions(size_t positions) { comm().ddaScratchBytes = 2 * positions * kPosBytes8; }
+
+  bool Eligible(size_t recvcount, ncclDataType_t datatype = ncclFloat32, ncclRedOp_t op = ncclSum) {
+    return ncclReduceScatterDdaFabricHierLL128Eligible(mock_.get(), kSendbuff, kRecvbuff, recvcount, datatype, op);
+  }
+
+  const DdaLaunch& RunOne(size_t recvcount, const void* sendbuff = kSendbuff) {
+    g_ddaLaunches.clear();
+    EXPECT_EQ(ncclReduceScatterDdaFabricHierLL128(sendbuff, kRecvbuff, recvcount, ncclFloat32, ncclSum, mock_.get(),
+                                                  kStream),
+              ncclSuccess);
+    EXPECT_EQ(g_ddaLaunches.size(), 1u);
+    return g_ddaLaunches.at(0);
+  }
+
+  // The (grid, block) of a launch of `slices` fp32 slices per shard.
+  std::pair<unsigned, unsigned> GridBlock(size_t slices) {
+    const DdaLaunch& launch = RunOne(slices * kSliceFloats);
+    EXPECT_EQ(ncclReduceScatterDdaFabricHierLL128Blocks(mock_.get(), slices * kSliceFloats, ncclFloat32),
+              launch.grid.x);
+    return {launch.grid.x, launch.block.x};
+  }
+
+  DdaFabricMockComm mock_;
+  std::map<std::string, int64_t> params_;
+};
+
+template <typename T, int S, int G, bool kAligned = true>
+const void* HierKernel() {
+  return KernelPtr(&dda::common::ddaReduceScatterFabricHierLL128<T, S, G, kAligned>);
+}
+
+TEST_F(DdaReduceScatterFabricHierLL128Microtest, Eligible_PartitionedCardsOnly) {
+  EXPECT_TRUE(Eligible(4));
+  comm().ddaHierScaleIn = 0;
+  EXPECT_FALSE(Eligible(4));
+  comm().ddaHierScaleIn = 2;
+  mock_.setFabricResourcesPresent(false);
+  EXPECT_FALSE(Eligible(4));
+}
+
+TEST_F(DdaReduceScatterFabricHierLL128Microtest, Eligible_SumOf16BShardsIn2Or4ByteTypes) {
+  EXPECT_TRUE(Eligible(8, ncclFloat16));
+  EXPECT_TRUE(Eligible(8, ncclBfloat16));
+  EXPECT_FALSE(Eligible(16, ncclFloat8e4m3));
+  EXPECT_FALSE(Eligible(4, ncclFloat32, ncclMax));
+  EXPECT_FALSE(Eligible(0));
+  EXPECT_FALSE(Eligible(6));
+}
+
+// A warp needs 5 ring positions once its slices wrap, so a bank holding fewer runs nothing.
+TEST_F(DdaReduceScatterFabricHierLL128Microtest, Eligible_NeedsFiveRingPositions) {
+  SetRingPositions(5);
+  EXPECT_TRUE(Eligible(4));
+  SetRingPositions(4);
+  EXPECT_FALSE(Eligible(4));
+  // RCCL_DDA_RS_HIER_LL128_SCRATCH_BYTES caps the scratch the tier uses.
+  SetRingPositions(1000);
+  params_["RCCL_DDA_RS_HIER_LL128_SCRATCH_BYTES"] = 2 * 4 * kPosBytes8;
+  EXPECT_FALSE(Eligible(4));
+  params_["RCCL_DDA_RS_HIER_LL128_SCRATCH_BYTES"] = 2 * 5 * kPosBytes8;
+  EXPECT_TRUE(Eligible(4));
+}
+
+TEST_F(DdaReduceScatterFabricHierLL128Microtest, Launch_PassesGeometryAndBank) {
+  SetRingPositions(1000);
+  params_["RCCL_DDA_RS_HIER_LL128_SCRATCH_BYTES"] = 2 * 500 * kPosBytes8;
+  const DdaLaunch& launch = RunOne(10 * kSliceFloats);
+  EXPECT_EQ(launch.kernel, (HierKernel<float, 2, 4>()));
+  EXPECT_EQ(launch.stream, kStream);
+  EXPECT_EQ(launch.stopEvent, kStopEvent);
+  ASSERT_EQ(launch.args.size(), 12u);
+  EXPECT_EQ(launch.Arg<float**>(0), comm().ddaPeerPtrsDev);
+  EXPECT_EQ(launch.Arg<float*>(1), kRecvbuff);
+  EXPECT_EQ(launch.Arg<const float*>(2), kSendbuff);
+  EXPECT_EQ(launch.Arg<size_t>(3), 10 * kSliceFloats * sizeof(float));
+  EXPECT_EQ(launch.Arg<int>(4), 7);
+  EXPECT_EQ(launch.Arg<int>(5), 2);
+  EXPECT_EQ(launch.Arg<int>(6), 4);
+  EXPECT_EQ(launch.Arg<uint32_t*>(7), comm().ddaLLEpochDev);
+  EXPECT_EQ(launch.Arg<int>(8), 96);
+  EXPECT_EQ(launch.Arg<size_t>(9), 10u);
+  EXPECT_EQ(launch.Arg<size_t>(10), 500 * kPosBytes8);
+  EXPECT_EQ(launch.Arg<dda::common::DdaKernelParams>(11).flag, comm().abortFlagDev);
+}
+
+// DPX at 8, 16, 32 and 64 ranks takes an unrolled instance, any other layout the runtime one; a misaligned user buffer
+// the unaligned variant.
+TEST_F(DdaReduceScatterFabricHierLL128Microtest, Launch_PicksInstance) {
+  const std::pair<int, const void*> cases[] = {
+    {16, HierKernel<float, 2, 8>()}, {32, HierKernel<float, 2, 16>()}, {64, HierKernel<float, 2, 32>()},
+    {12, HierKernel<float, 0, 0>()}};
+  for (const auto& c : cases) {
+    comm().nRanks = c.first;
+    EXPECT_EQ(RunOne(4).kernel, c.second) << c.first << " ranks";
+  }
+  comm().nRanks = 8;
+  comm().ddaHierScaleIn = 4;
+  EXPECT_EQ(RunOne(4).kernel, (HierKernel<float, 0, 0>()));
+  comm().ddaHierScaleIn = 2;
+  EXPECT_EQ(RunOne(4, reinterpret_cast<void*>(0x1008)).kernel, (HierKernel<float, 2, 4, false>()));
+}
+
+// A warp a slice: blocks narrow from 256 threads while the grid is below the block cap; DDA_LL128_RS_THREADS fixes them.
+TEST_F(DdaReduceScatterFabricHierLL128Microtest, Grid_NarrowsSmallShards) {
+  EXPECT_EQ(GridBlock(96 * 8), std::make_pair(96u, 256u));
+  EXPECT_EQ(GridBlock(96 * 8 * 10), std::make_pair(96u, 256u));
+  EXPECT_EQ(GridBlock(96 * 4), std::make_pair(96u, 128u));
+  EXPECT_EQ(GridBlock(10), std::make_pair(10u, 32u));
+  params_["RCCL_DDA_LL128_RS_THREADS"] = 128;
+  EXPECT_EQ(GridBlock(10), std::make_pair(3u, 128u));
+}
+
+// Slices that wrap the ring keep at least 5 positions per warp, narrowing blocks before dropping any.
+TEST_F(DdaReduceScatterFabricHierLL128Microtest, Grid_KeepsFivePositionsPerWarpWhenWrapping) {
+  SetRingPositions(800);
+  EXPECT_EQ(GridBlock(768), std::make_pair(96u, 256u));  // 768 warps, one position each: no wrap
+  SetRingPositions(3840);
+  EXPECT_EQ(GridBlock(4000), std::make_pair(96u, 256u));  // 5 positions for each of 768 warps
+  SetRingPositions(767);
+  EXPECT_EQ(GridBlock(768), std::make_pair(96u, 32u));
+  SetRingPositions(100);
+  EXPECT_EQ(GridBlock(1000), std::make_pair(20u, 32u));
+  SetRingPositions(5);
+  EXPECT_EQ(GridBlock(1000), std::make_pair(1u, 32u));
+  // A DDA_LL128_RS_THREADS width narrows only while one block would not fit.
+  params_["RCCL_DDA_LL128_RS_THREADS"] = 256;
+  SetRingPositions(100);
+  EXPECT_EQ(GridBlock(1000), std::make_pair(2u, 256u));
+  SetRingPositions(20);
+  EXPECT_EQ(GridBlock(1000), std::make_pair(1u, 128u));
 }
 
 }  // namespace
