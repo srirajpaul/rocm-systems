@@ -60,4 +60,15 @@ ncclResult_t ncclReduceScatterDdaFabricLL128(const void* sendbuff, void* recvbuf
 // operands. Mirrors the launch grid math so reporting reflects real occupancy.
 uint32_t ncclReduceScatterDdaFabricLL128Blocks(ncclComm* comm, size_t recvcount, ncclDataType_t datatype);
 
+// Hierarchical Simple fabric path for partitioned cards: reduces within the card, then sends each other card one
+// partial sum. Eligible says whether it can run; the size window is the selector's.
+bool ncclReduceScatterDdaFabricHierSimpleEligible(ncclComm* comm, const void* sendbuff, void* recvbuff,
+                                                  size_t recvcount, ncclDataType_t datatype, ncclRedOp_t op);
+
+ncclResult_t ncclReduceScatterDdaFabricHierSimple(const void* sendbuff, void* recvbuff, size_t recvcount,
+                                                  ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm,
+                                                  cudaStream_t stream);
+
+uint32_t ncclReduceScatterDdaFabricHierSimpleBlocks(ncclComm* comm, size_t recvcount, ncclDataType_t datatype);
+
 #endif
