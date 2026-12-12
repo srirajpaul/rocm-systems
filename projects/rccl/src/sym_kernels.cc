@@ -481,7 +481,7 @@ static bool sameCard(struct ncclPeerInfo const& a, struct ncclPeerInfo const& b)
 }
 
 // How many consecutive ranks share a physical device.
-static int computeHierScaleInSize(struct ncclComm* comm) {
+int computeHierScaleInSize(struct ncclComm* comm) {
   struct ncclPeerInfo* peerInfo = comm->peerInfo;
   if (peerInfo == nullptr || comm->nRanks < 2) return 0;
 
