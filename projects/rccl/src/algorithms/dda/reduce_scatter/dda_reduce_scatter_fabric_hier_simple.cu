@@ -82,11 +82,17 @@ static inline size_t ddaHierSimpleRsRing(const ncclComm* comm) {
   return ddaHierSimpleRsRing(comm, ddaHierSimpleRsChunk());
 }
 
+// Warps the group-ramp schedule keeps before it gives any up: halving the warps from here costs far more than smaller
+// flag groups do.
+constexpr size_t kDdaHierSimpleRsTargetWarps = 384;
+
 struct DdaHierSimpleRsGeom {
   dim3 grid;
   dim3 block;
   size_t chunkBytes;
   bool blockUnits;
+  int group; // cross-card flag group, after fitting the ring
+  int pushLead; // pushes ahead of sends, after fitting the ring
 };
 
 // A warp carries one chunk at a time. Blocks narrow from ddaHierSimpleRsThreads() while the grid stays below the block
@@ -106,7 +112,8 @@ static inline DdaHierSimpleRsGeom ddaHierSimpleRsGeom(const ncclComm* comm, size
     const size_t ring = ddaHierSimpleRsRing(comm, chunk);
     size_t blocks = std::min(chunks, maxBlocks0);
     if (chunks > ring / blocks * blocks) blocks = std::min(blocks, ring / kDdaHierSimpleRsRingDepth);
-    return {dim3((unsigned)std::max<size_t>(blocks, 1)), dim3(threads), chunk, true};
+    return {dim3((unsigned)std::max<size_t>(blocks, 1)), dim3(threads), chunk, true,
+            (int)rcclParamDdaRsHierSimpleGroup(), (int)rcclParamDdaRsHierSimplePushLead()};
   }
   // With ramp, the first rounds are 2 KiB, so size the grid as if every chunk were.
   const size_t unitBytes = rcclParamDdaRsHierSimpleRamp() ? kDdaHierSimpleRsPassBytes : ddaHierSimpleRsChunk();
@@ -121,22 +128,47 @@ static inline DdaHierSimpleRsGeom ddaHierSimpleRsGeom(const ncclComm* comm, size
   }
   size_t blocks = std::min(blocksFor(), maxBlocks);
   // Rounds, not chunks, now decide the wrap, so always keep enough positions per warp (4K with groups of K).
-  const int64_t group = rcclParamDdaRsHierSimpleGroup();
+  int64_t group = rcclParamDdaRsHierSimpleGroup();
+  int64_t pushLeadArg = rcclParamDdaRsHierSimplePushLead();
+  const size_t slack = (size_t)std::max<int64_t>(rcclParamDdaRsHierSimpleFinishSlack(), 0);
   // Positions per warp: 2P + F + 1 for the in-card pushes and 2F + 1 for the cross-card sends, F the finish lag.
-  const size_t pushLead = rcclParamDdaRsHierSimplePushGroup() > 1 ?
-                            (size_t)rcclParamDdaRsHierSimplePushGroup() + 1 :
-                            (size_t)std::max<int64_t>(rcclParamDdaRsHierSimplePushLead(), 1);
-  const size_t lag = (size_t)std::max<int64_t>(group, 1) + (size_t)std::max<int64_t>(rcclParamDdaRsHierSimpleFinishSlack(), 0);
-  const size_t depth = group <= 1                         ? kDdaHierSimpleRsRingDepth :
-                       rcclParamDdaRsHierSimplePushGroups() ? 3 * (size_t)group + 3 :
-                                                              std::max(2 * pushLead + lag + 1, 2 * lag + 1);
+  const auto depthOf = [&](int64_t k, int64_t lead) -> size_t {
+    const size_t p = rcclParamDdaRsHierSimplePushGroup() > 1 ? (size_t)rcclParamDdaRsHierSimplePushGroup() + 1 :
+                                                               (size_t)std::max<int64_t>(lead, 1);
+    const size_t lag = (size_t)std::max<int64_t>(k, 1) + slack;
+    return k <= 1                                ? kDdaHierSimpleRsRingDepth :
+           rcclParamDdaRsHierSimplePushGroups() ? 3 * (size_t)k + 3 :
+                                                  std::max(2 * p + lag + 1, 2 * lag + 1);
+  };
+  // Group ramp fits the ring by shrinking its groups (powers of 2: the ramp's group starts assume it) and then its push
+  // lead before it gives up warps. Only comm-wide values decide, so every rank picks the same schedule.
+  if (rcclParamDdaRsHierSimpleGroupRamp() && group > 1 && !rcclParamDdaRsHierSimplePushGroups() &&
+      rcclParamDdaRsHierSimplePushGroup() <= 1) {
+    const size_t budget = ring / std::min(kDdaHierSimpleRsTargetWarps, warps() * blocks);
+    const int64_t lead0 = std::max<int64_t>(pushLeadArg, 1);
+    int64_t k = 1;
+    while (k * 2 <= group) k *= 2;
+    int64_t lead = lead0;
+    while (depthOf(k, lead) > budget && (k > 1 || lead > 1)) {
+      if (lead > 1) {
+        --lead;
+      } else {
+        k /= 2;
+        lead = lead0;
+      }
+    }
+    group = k;
+    pushLeadArg = lead;
+  }
+  const size_t depth = depthOf(group, pushLeadArg);
   if (ring < depth * warps() * blocks) {
     while (threads > (unsigned)kDdaLL128Warp && ring < depth * warps() * maxBlocks) {
       threads /= 2;
     }
     blocks = std::min({blocksFor(), maxBlocks, ring / (depth * warps())});
   }
-  return {dim3((unsigned)std::max<size_t>(blocks, 1)), dim3(threads), ddaHierSimpleRsChunk(), false};
+  return {dim3((unsigned)std::max<size_t>(blocks, 1)), dim3(threads), ddaHierSimpleRsChunk(), false, (int)group,
+          (int)pushLeadArg};
 }
 
 template <typename T>
@@ -156,9 +188,9 @@ static ncclResult_t ncclReduceScatterDdaFabricHierSimpleTyped(const void* sendbu
   const bool aligned = dda::common::ddaUserBuffers16ByteAligned(sendbuff, recvbuff);
   INFO(NCCL_COLL,
        "DDA fabric ReduceScatter hierarchical Simple: nRanks=%d scaleIn=%d shardBytes=%zu chunkBytes=%zu chunks=%zu "
-       "grid=%u block=%u blockUnits=%d (bankSize=%zu, ring=%zu, aligned=%d)",
+       "grid=%u block=%u blockUnits=%d group=%d pushLead=%d (bankSize=%zu, ring=%zu, aligned=%d)",
        comm->nRanks, scaleIn, shardBytes, chunkBytes, chunks, geom.grid.x, geom.block.x, (int)geom.blockUnits,
-       bankSize, ddaHierSimpleRsRing(comm, chunkBytes), (int)aligned);
+       geom.group, geom.pushLead, bankSize, ddaHierSimpleRsRing(comm, chunkBytes), (int)aligned);
 
   const dda::common::DdaKernelParams params{comm->abortFlagDev};
   const hipEvent_t stopEvent = rcclTakeAddonStopEvent(comm);
@@ -166,8 +198,8 @@ static ncclResult_t ncclReduceScatterDdaFabricHierSimpleTyped(const void* sendbu
     hipExtLaunchKernelGGL(kernel, geom.grid, geom.block, 0, stream, /*startEvent=*/nullptr, stopEvent, /*flags=*/0,
                           peers, static_cast<T*>(recvbuff), static_cast<const T*>(sendbuff), shardBytes, comm->rank,
                           scaleIn, nGroups, epochDev, epochLen, chunks, chunkBytes, bankSize, geom.blockUnits,
-                          (bool)rcclParamDdaRsHierSimpleRamp(), (int)rcclParamDdaRsHierSimpleGroup(),
-                          (bool)rcclParamDdaRsHierSimplePushGroups(), (int)rcclParamDdaRsHierSimplePushLead(),
+                          (bool)rcclParamDdaRsHierSimpleRamp(), geom.group,
+                          (bool)rcclParamDdaRsHierSimplePushGroups(), geom.pushLead,
                           (bool)rcclParamDdaRsHierSimpleGroupRamp(), (int)rcclParamDdaRsHierSimpleFinishSlack(),
                           (int)rcclParamDdaRsHierSimplePushGroup(), params);
   };
