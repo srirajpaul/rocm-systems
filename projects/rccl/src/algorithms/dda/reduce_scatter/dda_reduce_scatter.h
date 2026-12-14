@@ -71,4 +71,14 @@ ncclResult_t ncclReduceScatterDdaFabricHierLL128(const void* sendbuff, void* rec
 
 uint32_t ncclReduceScatterDdaFabricHierLL128Blocks(ncclComm* comm, size_t recvcount, ncclDataType_t datatype);
 
+// Hierarchical Simple fabric path for partitioned cards: push, send and finish blocks with piece flags.
+bool ncclReduceScatterDdaFabricHierSimpleEligible(ncclComm* comm, const void* sendbuff, void* recvbuff,
+                                                  size_t recvcount, ncclDataType_t datatype, ncclRedOp_t op);
+
+ncclResult_t ncclReduceScatterDdaFabricHierSimple(const void* sendbuff, void* recvbuff, size_t recvcount,
+                                                  ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm,
+                                                  cudaStream_t stream);
+
+uint32_t ncclReduceScatterDdaFabricHierSimpleBlocks(ncclComm* comm, size_t recvcount, ncclDataType_t datatype);
+
 #endif

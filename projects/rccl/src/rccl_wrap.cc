@@ -123,6 +123,8 @@ RCCL_PARAM(DdaLL128Threshold, "DDA_LL128_THRESHOLD", kDdaThresholdUnset);
 RCCL_PARAM(DdaRsHierLL128, "DDA_RS_HIER_LL128", 1);
 RCCL_PARAM(DdaRsHierLL128MinBytes, "DDA_RS_HIER_LL128_MIN_BYTES", kDdaThresholdUnset);
 RCCL_PARAM(DdaRsHierLL128MaxBytes, "DDA_RS_HIER_LL128_MAX_BYTES", kDdaThresholdUnset);
+// Experiment: 1 forces the hierarchical Simple ReduceScatter at every size it is eligible for.
+RCCL_PARAM(DdaRsHierSimple, "DDA_RS_HIER_SIMPLE", 0);
 // Broadcast DDA: unset follows the arch table (any Broadcast DDA tier), 0 off, >0 on.
 RCCL_PARAM(DdaBc, "DDA_BC", kDdaThresholdUnset);
 // Development only: lets Broadcast LL run on the single-node IPC DDA path (e.g. gfx950).
@@ -2926,7 +2928,9 @@ ncclResult_t rcclSelectReduceScatter(struct ncclComm* comm, const void* sendbuff
     size_t rsDdaHierLL128Max = 0;
     rcclDdaRsHierLL128Window(comm, &rsDdaHierLL128Min, &rsDdaHierLL128Max);
     const size_t rsDdaEntryMax =
-      std::max(rcclDdaEntryThresholdTab(archTable, ncclFuncReduceScatter, comm->nRanks), rsDdaHierLL128Max);
+      rcclParamDdaRsHierSimple() ?
+        SIZE_MAX :
+        std::max(rcclDdaEntryThresholdTab(archTable, ncclFuncReduceScatter, comm->nRanks), rsDdaHierLL128Max);
     if (!symEligible && rcclDdaEnabled(comm, totalBytes, rsDdaEntryMax, query, "RS")) {
       const bool ddaFabricArch   = IsArchMatch(comm->archName, "gfx1250");
       if (ddaFabricArch) {
@@ -2937,6 +2941,13 @@ ncclResult_t rcclSelectReduceScatter(struct ncclComm* comm, const void* sendbuff
           decision->algo = RCCL_DDA_FABRIC_LL;
           decision->protocol = NCCL_PROTO_LL;
           decision->nMaxChannels = ncclReduceScatterDdaFabricLLBlocks(comm, recvcount, datatype);
+          return rcclSelectDone("RS", query, decision);
+        }
+        if (rcclParamDdaRsHierSimple() &&
+            ncclReduceScatterDdaFabricHierSimpleEligible(comm, sendbuff, recvbuff, recvcount, datatype, op)) {
+          decision->algo = RCCL_DDA_FABRIC_HIER;
+          decision->protocol = NCCL_PROTO_SIMPLE;
+          decision->nMaxChannels = ncclReduceScatterDdaFabricHierSimpleBlocks(comm, recvcount, datatype);
           return rcclSelectDone("RS", query, decision);
         }
         if (totalBytes > rsDdaHierLL128Min && totalBytes <= rsDdaHierLL128Max &&

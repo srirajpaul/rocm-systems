@@ -207,6 +207,13 @@ public:
   __device__ __forceinline__ void epochPostPiece(int to, FlagType epoch, unsigned piece) {
     epochPost(to, epoch + 2 + piece);
   }
+  // Posts piece `piece` to rank `to` from this block. The caller has waited until the stores it publishes have
+  // completed (several roles of a block post on their own).
+  __device__ __forceinline__ void epochStorePiece(int to, FlagType epoch, unsigned piece) {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+    __scoped_atomic_store_n(peerFlags_[to] + getEpochFlagIdx(selfRank_, blockIdx.x), epoch + 2 + piece,
+                            __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+  }
 
   __device__ __forceinline__ void epochWaitPiece(const FlagType* ready, FlagType epoch, unsigned piece) {
     if (threadIdx.x == 0) {
