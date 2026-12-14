@@ -15,6 +15,7 @@
 
 #pragma once
 
+#include "algorithms/dda/fabric/fabric_gpu_barrier.h"
 #include "algorithms/dda/reduce_scatter/reduce_scatter_dda_fabric_ll128.h"
 
 // TEMP experiment switches.
@@ -158,6 +159,9 @@ struct DdaHierSimpleRs {
   size_t depth; // D
   uint32_t flag32;
   DdaKernelParams params;
+  FabricGpuBarrier bar; // epochFlags: the fabric barrier whose epoch pieces carry the flags
+  uint32_t ep; // epochFlags: this launch's epoch
+  bool epochFlags; // waits are epoch pieces: a gate's flag holds the piece
   int S, G, nW, rank, inRank, upRank, pkg0, sumSlot0, lane;
   int unitThreads, t; // threads of a unit, and mine in it
   size_t posStride;
@@ -166,10 +170,12 @@ struct DdaHierSimpleRs {
   __device__ __forceinline__ DdaHierSimpleRs(T* const* __restrict__ peerScratch_, T* recvbuff, const T* sendbuff,
                                              size_t shardBytes_, size_t chunkBytes_, int rank_, int scaleInRt,
                                              int nGroupsRt, uint32_t flag32_, size_t bankSize, size_t warps_,
-                                             int unitThreads_, int group, DdaKernelParams params_)
+                                             int unitThreads_, int group, DdaKernelParams params_,
+                                             const FabricGpuBarrier& bar_, uint32_t ep_, bool epochFlags_)
     : peerScratch(peerScratch_), src(reinterpret_cast<const int8_t*>(sendbuff)),
       dst(reinterpret_cast<int8_t*>(recvbuff)), shardBytes(shardBytes_), chunkBytes(chunkBytes_), warps(warps_),
-      flag32(flag32_), params(params_), rank(rank_), unitThreads(unitThreads_) {
+      flag32(flag32_), params(params_), bar(bar_), ep(ep_), epochFlags(epochFlags_), rank(rank_),
+      unitThreads(unitThreads_) {
     S = ScaleIn ? ScaleIn : scaleInRt;
     G = NGroups ? NGroups : nGroupsRt;
     nW = ddaHierSimpleRsWriters(S, G);
@@ -295,6 +301,15 @@ struct DdaHierSimpleRs {
   // Waits until my flags e0 .. e0 + n - 1 of ring position pos hold flag, a lane per flag. False on abort.
   __device__ __forceinline__ bool wait(size_t pos, int e0, int n, uint64_t flag) const {
     if constexpr (HS_NOSYNC == 1 || HS_NOSYNC == 2) return true; // 3: waits kept, drains dropped
+    if (epochFlags) {
+      // flag is the piece. e0 == 0: my package peers' pushes; else the partial sums of the packages 1 .. n down.
+      if (e0 == 0) {
+        return bar.template epochWaitPieces<false>([&](int k) { return pkg0 + (inRank + 1 + k) % S; }, n, ep,
+                                                   (unsigned)flag);
+      }
+      return bar.template epochWaitPieces<false>([&](int k) { return (upRank - 1 - k + 2 * G) % G * S + inRank; }, n,
+                                                 ep, (unsigned)flag);
+    }
     int spins = 0;
     for (int base = 0; base < n; base += kDdaLL128Warp) {
       const int e = base + lane;
@@ -560,7 +575,9 @@ __launch_bounds__(kDdaHierSimpleRsMaxThreads) __global__ void ddaReduceScatterFa
   bool groupRamp, // group sizes 1, 2, .., K / 2, K, .., K, K / 2, .., 1
   int finishSlack, // groupRamp: finish a group this many iterations after its flags go out
   int pushGroup, // groupRamp: in-card push flags per this many chunks (pushes run pushGroup + 1 ahead)
-  bool blockFlags, // groupRamp: one flag per block and round, posted by the block's last warp to arrive
+  int blockFlags, // groupRamp: one flag per block and round, posted by the block's last warp to arrive; 1 = own
+                  // flags at ring positions, 2 = the fabric barrier's epoch pieces
+  FabricGpuBarrier barrier, // blockFlags 2
   DdaKernelParams params) {
 #if defined(__gfx1250__) || defined(__gfx1250_strict__)
   const int warp = __builtin_amdgcn_readfirstlane(threadIdx.x / kDdaLL128Warp);
@@ -572,9 +589,12 @@ __launch_bounds__(kDdaHierSimpleRsMaxThreads) __global__ void ddaReduceScatterFa
   const size_t unit = (size_t)blockIdx.x * perBlock + (blockUnits ? 0 : (size_t)warp);
   const size_t stride = (size_t)gridDim.x * perBlock;
   const uint32_t flag32 = ddaGetLLEpochInc(epochDev, blockIdx.x, 1);
+  // Epoch pieces only on the group-ramp path, the one that posts them.
+  const bool epochMode = blockFlags == 2 && group > 1 && groupRamp;
+  const uint32_t ep = epochMode ? barrier.epochBegin() : 0u;
   const DdaHierSimpleRs<T, ScaleIn, NGroups, kAligned> rs(peerScratch, recvbuff, sendbuff, shardBytes, chunkBytes,
                                                           rank, scaleInRt, nGroupsRt, flag32, bankSize, stride,
-                                                          unitThreads, group, params);
+                                                          unitThreads, group, params, barrier, ep, epochMode);
   // Every wave drains its stores; a block unit then syncs, so its flags go out once all of them are done. The vote
   // also makes an abort block-uniform, so no wave is left at a barrier.
   const auto drain = [&](bool ok) {
@@ -606,18 +626,23 @@ __launch_bounds__(kDdaHierSimpleRsMaxThreads) __global__ void ddaReduceScatterFa
       return (n - s + 1) / 2;
     };
     const auto ck = [&](size_t j) { return rs.chunkOf(rs.roundAt(j), unit); };
-    // Block flags: a block's flag for a round is the one at its first warp's position. Each warp drains its own stores
-    // and arrives on an LDS counter per post (in-card and cross-card separately; every warp posts the same sequence, so
-    // the n-th post of a kind is counter n % 64); the warp that completes the count posts. Lock-step keeps a warp
-    // within a few posts of its block's slowest warp, so 64 counters a kind suffice.
+    // Block flags: one flag per block and round. Each warp drains its own stores and arrives on an LDS counter per post
+    // (in-card and cross-card separately; every warp posts the same sequence, so the n-th post of a kind is counter
+    // n % 64); the warp that completes the count posts. Lock-step keeps a warp within a few posts of its block's
+    // slowest warp, so 64 counters a kind suffice. 1: the flag is the one at the block's first warp's ring position.
+    // 2: the fabric barrier's epoch pieces, piece = chunk (in-card) or the group's first chunk (cross-card).
     __shared__ uint32_t arrived[2][64];
     if (blockFlags) {
       for (int e = (int)threadIdx.x; e < 2 * 64; e += (int)blockDim.x) arrived[e / 64][e % 64] = 0;
       __syncthreads();
     }
     const size_t wib = blockUnits ? 0 : (size_t)warp; // my warp in the block
-    const auto gateOf = [&](DdaHierSimpleChunk c) {
-      if (blockFlags) c.pos -= wib;
+    const auto gateOf = [&](DdaHierSimpleChunk c, size_t piece) {
+      if (epochMode) {
+        c.flag = piece;
+      } else if (blockFlags) {
+        c.pos -= wib;
+      }
       return c;
     };
     size_t posts[2] = {0, 0}; // my posts so far, per kind
@@ -629,17 +654,38 @@ __launch_bounds__(kDdaHierSimpleRsMaxThreads) __global__ void ddaReduceScatterFa
       old = __shfl(old, 0);
       return old + 1 == (uint32_t)((r / 64 + 1) * perBlock);
     };
+    // Chunk j pushed (in-card), and the group starting at s0 sent (cross-card).
+    const auto postIn = [&](size_t j) {
+      if (epochMode) {
+        if (FabricGpuBarrier::epochArriveLast(arrived[0], 64, (unsigned)posts[0]++, (unsigned)perBlock)) {
+          barrier.epochPostPieces([&](int k) { return rs.pkg0 + (rs.inRank + 1 + k) % rs.S; }, rs.S - 1, ep,
+                                  (unsigned)j);
+        }
+      } else if (lastToArrive(0)) {
+        rs.postPush(gateOf(ck(j), j));
+      }
+    };
+    const auto postUp = [&](size_t s0) {
+      if (epochMode) {
+        if (FabricGpuBarrier::epochArriveLast(arrived[1], 64, (unsigned)posts[1]++, (unsigned)perBlock)) {
+          barrier.epochPostPieces([&](int d) { return (rs.upRank + 1 + d) % rs.G * rs.S + rs.inRank; }, rs.G - 1, ep,
+                                  (unsigned)s0);
+        }
+      } else if (lastToArrive(1)) {
+        rs.postSend(gateOf(ck(s0), s0));
+      }
+    };
     for (size_t m = 0; m < P && m < n; ++m) {
       const DdaHierSimpleChunk c = ck(m);
       if (c.bytes) rs.push(c);
     }
     if (n && Kin > 1) {
       rs.drain();
-      if (lastToArrive(0)) rs.postPush(gateOf(ck(0))); // in-card group 0
+      postIn(0); // in-card group 0
     } else if (n && P > 1) {
       rs.drain();
       for (size_t m = 0; m + 1 < P && m < n; ++m) {
-        if (lastToArrive(0)) rs.postPush(gateOf(ck(m)));
+        postIn(m);
       }
     }
     size_t f = 0; // next chunk to finish
@@ -650,35 +696,37 @@ __launch_bounds__(kDdaHierSimpleRsMaxThreads) __global__ void ddaReduceScatterFa
       const bool ps = i > 0 && i <= n && (i == n || startOf(i) == i); // the group ending at i - 1 is sent
       if (pp || ps) {
         rs.drain();
-        if (pp && lastToArrive(0)) rs.postPush(gateOf(ck(pj)));
-        if (ps && lastToArrive(1)) rs.postSend(gateOf(ck(startOf(i - 1))));
+        if (pp) postIn(pj);
+        if (ps) postUp(startOf(i - 1));
       }
       const bool sendGate = i % Kin == 0;
       // Flags this iteration's send and first finish wait on, loaded before the push.
-      const bool peekOn = HS_PEEK && !(HS_NOSYNC == 1 || HS_NOSYNC == 2);
+      const bool peekOn = HS_PEEK && !(HS_NOSYNC == 1 || HS_NOSYNC == 2) && !epochMode;
       uint64_t sendPeek = 0, finPeek = 0;
       const size_t f0 = startOf(f < n ? f : 0);
       const bool finGate = f < n && f0 == f && f0 + sizeOf(f0) + (size_t)finishSlack <= i;
-      if (peekOn && i < n && sendGate) sendPeek = rs.peek(gateOf(ck(i)).pos, 0, rs.S - 1);
-      if (peekOn && finGate) finPeek = rs.peek(gateOf(ck(f)).pos, rs.S - 1, rs.nW - (rs.S - 1));
+      if (peekOn && i < n && sendGate) sendPeek = rs.peek(gateOf(ck(i), i).pos, 0, rs.S - 1);
+      if (peekOn && finGate) finPeek = rs.peek(gateOf(ck(f), f).pos, rs.S - 1, rs.nW - (rs.S - 1));
       if (i + P < n) {
         const DdaHierSimpleChunk c = ck(i + P);
         if (c.bytes) rs.push(c);
       }
       if (i < n) {
         const DdaHierSimpleChunk c = ck(i);
-        const DdaHierSimpleChunk g = gateOf(c);
+        const DdaHierSimpleChunk g = gateOf(c, i);
         if (c.bytes) ok = rs.send(c, tail, sendGate ? &g : nullptr, peekOn ? &sendPeek : nullptr);
       }
       for (int r = 0; r < 2 && ok && f < n; ++r) {
         const size_t s0 = startOf(f);
         if (s0 + sizeOf(s0) + (size_t)finishSlack > i) break; // its group's flags go out at iteration s0 + size
         const DdaHierSimpleChunk c = ck(f);
-        const DdaHierSimpleChunk g = gateOf(c);
+        const DdaHierSimpleChunk g = gateOf(c, s0);
         if (c.bytes) ok = rs.finish(c, s0 == f ? &g : nullptr, rs.S - 1, peekOn && r == 0 && finGate ? &finPeek : nullptr);
         ++f;
       }
     }
+    // Values posted this launch reach ep + 2 + (n - 1); the next launch starts above them.
+    if (epochMode) barrier.epochEnd(ep, (unsigned)(n + 1));
     ddaLL128WaitStores();
     ddaSetLLEpoch(epochDev, epochLen, blockIdx.x, gridDim.x, flag32);
     return;

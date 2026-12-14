@@ -229,6 +229,60 @@ public:
     return peerFlags_[selfRank_] + getEpochFlagIdx(from, fromBlock);
   }
 
+  // ---- Fan-out epoch pieces --------------------------------------------------------------------------------------
+  // For a block that posts to and waits on many ranks, with posts running pieces ahead of the matching waits. Same
+  // slots and values as epochPostPiece / epochWaitPiece (piece p is epoch + 2 + p), but no block-wide sync: a wave
+  // arrives on an LDS counter instead of a barrier, one lane stores per destination, and each wave polls for itself.
+
+  // A wave's arrival at post `post`: once its own loads and stores have completed, the wave adds itself to
+  // arrived[post % slots] (block-shared, zeroed before the first post). True for the wave that completes the count of
+  // `waves`; that wave then posts, so no wave waits for the others. Every wave must make the same posts in the same
+  // order, and none may run `slots` posts ahead of the block's slowest wave.
+  __device__ __forceinline__ static bool epochArriveLast(uint32_t* arrived, unsigned slots, unsigned post,
+                                                         unsigned waves) {
+#if defined(__gfx1250__)
+    asm volatile("s_wait_loadcnt 0x0\n\ts_wait_storecnt 0x0" ::: "memory");
+#else
+    __threadfence_system();
+#endif
+    uint32_t old = 0;
+    if (threadIdx.x % warpSize == 0) old = atomicAdd(&arrived[post % slots], 1u);
+    old = __shfl(old, 0);
+    return old + 1 == (post / slots + 1) * waves;
+  }
+
+  // Posts piece `piece` to ranks to(k), k < n <= warpSize, a lane each. The stores it publishes must have completed
+  // (epochArriveLast, or orderDestWrites); scratch accesses are system scope, so no release fence.
+  template <typename To>
+  __device__ __forceinline__ void epochPostPieces(To to, int n, FlagType epoch, unsigned piece) const {
+    const int lane = static_cast<int>(threadIdx.x % warpSize);
+    if (lane < n) {
+      __scoped_atomic_store_n(peerFlags_[to(lane)] + getEpochFlagIdx(selfRank_, blockIdx.x), epoch + 2 + piece,
+                              __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+    }
+  }
+
+  // The calling wave waits until each rank from(k), k < n <= warpSize, has posted at least piece `piece` to this block;
+  // lane k polls rank from(k). No block-wide sync. kAcquire adds an acquire fence for callers that then read the data
+  // with loads below system scope. False on abort.
+  template <bool kAcquire, typename From>
+  __device__ __forceinline__ bool epochWaitPieces(From from, int n, FlagType epoch, unsigned piece) const {
+    const int lane = static_cast<int>(threadIdx.x % warpSize);
+    const FlagType want = epoch + 2 + piece;
+    const FlagType* slot = epochFlagFrom(lane < n ? from(lane) : selfRank_);
+    int spins = 0;
+    while (__any(lane < n &&
+                 static_cast<int32_t>(__scoped_atomic_load_n(slot, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM) - want) < 0)) {
+      if (params_.abortSpinTick(spins)) return false;
+    }
+    if constexpr (kAcquire) {
+      __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+    } else {
+      __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    }
+    return true;
+  }
+
   // ---- The flag calls of the peer-major pushes ----------------------------------------------------------------------
   // Two schemes behind the same three calls, chosen on the host with setEpochFlags (RCCL_DDA_A2A_PUSH_PEER_EPOCH):
   //   epoch (default): monotonic epoch flags, a post never waits (epochSignalWait / epochPostPiece / epochWaitPiece);

@@ -8,6 +8,7 @@
 
 #include "algorithms/dda/reduce_scatter/dda_reduce_scatter.h"
 
+#include "algorithms/dda/dda_init_detail.h" // DdaFabricBarrierState
 #include "algorithms/dda/fabric/fabric_gpu_barrier.h" // dda::common::kDdaMaxNranks
 #include "algorithms/dda/reduce_scatter/reduce_scatter_dda_fabric_hier_simple.h"
 #include "checks.h"
@@ -44,7 +45,8 @@ RCCL_PARAM(DdaRsHierSimpleGroupRamp, "DDA_RS_HIER_SIMPLE_GROUP_RAMP", 0);
 RCCL_PARAM(DdaRsHierSimpleFinishSlack, "DDA_RS_HIER_SIMPLE_FINISH_SLACK", 0);
 // Experiment: with group ramp, in-card push flags per this many chunks.
 RCCL_PARAM(DdaRsHierSimplePushGroup, "DDA_RS_HIER_SIMPLE_PUSH_GROUP", 1);
-// Experiment: with group ramp, 1 posts one flag per block and round (the block's last warp to arrive posts it).
+// Experiment: with group ramp, one flag per block and round, posted by the block's last warp to arrive: 1 = own
+// flags at ring positions, 2 = the fabric barrier's epoch pieces.
 RCCL_PARAM(DdaRsHierSimpleBlockFlags, "DDA_RS_HIER_SIMPLE_BLOCK_FLAGS", 0);
 // Experiment: 1 keeps a warp per chunk at any chunk size.
 RCCL_PARAM(DdaRsHierSimpleWarpUnits, "DDA_RS_HIER_SIMPLE_WARP_UNITS", 0);
@@ -203,7 +205,7 @@ static ncclResult_t ncclReduceScatterDdaFabricHierSimpleTyped(const void* sendbu
                           (bool)rcclParamDdaRsHierSimpleRamp(), geom.group,
                           (bool)rcclParamDdaRsHierSimplePushGroups(), geom.pushLead,
                           (bool)rcclParamDdaRsHierSimpleGroupRamp(), (int)rcclParamDdaRsHierSimpleFinishSlack(),
-                          (int)rcclParamDdaRsHierSimplePushGroup(), (bool)rcclParamDdaRsHierSimpleBlockFlags(), params);
+                          (int)rcclParamDdaRsHierSimplePushGroup(), (int)rcclParamDdaRsHierSimpleBlockFlags(), comm->ddaFabricBarrierState->barrierHost, params);
   };
   const auto launchShape = [&](auto s, auto g) {
     dda::common::ddaPickAligned(aligned, [&](auto a) {
