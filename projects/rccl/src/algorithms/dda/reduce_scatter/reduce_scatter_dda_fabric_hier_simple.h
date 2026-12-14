@@ -560,6 +560,7 @@ __launch_bounds__(kDdaHierSimpleRsMaxThreads) __global__ void ddaReduceScatterFa
   bool groupRamp, // group sizes 1, 2, .., K / 2, K, .., K, K / 2, .., 1
   int finishSlack, // groupRamp: finish a group this many iterations after its flags go out
   int pushGroup, // groupRamp: in-card push flags per this many chunks (pushes run pushGroup + 1 ahead)
+  bool blockFlags, // groupRamp: one flag per block and round, posted by the block's last warp to arrive
   DdaKernelParams params) {
 #if defined(__gfx1250__) || defined(__gfx1250_strict__)
   const int warp = __builtin_amdgcn_readfirstlane(threadIdx.x / kDdaLL128Warp);
@@ -605,16 +606,41 @@ __launch_bounds__(kDdaHierSimpleRsMaxThreads) __global__ void ddaReduceScatterFa
       return (n - s + 1) / 2;
     };
     const auto ck = [&](size_t j) { return rs.chunkOf(rs.roundAt(j), unit); };
+    // Block flags: a block's flag for a round is the one at its first warp's position. Each warp drains its own stores
+    // and arrives on an LDS counter per post (in-card and cross-card separately; every warp posts the same sequence, so
+    // the n-th post of a kind is counter n % 64); the warp that completes the count posts. Lock-step keeps a warp
+    // within a few posts of its block's slowest warp, so 64 counters a kind suffice.
+    __shared__ uint32_t arrived[2][64];
+    if (blockFlags) {
+      for (int e = (int)threadIdx.x; e < 2 * 64; e += (int)blockDim.x) arrived[e / 64][e % 64] = 0;
+      __syncthreads();
+    }
+    const size_t wib = blockUnits ? 0 : (size_t)warp; // my warp in the block
+    const auto gateOf = [&](DdaHierSimpleChunk c) {
+      if (blockFlags) c.pos -= wib;
+      return c;
+    };
+    size_t posts[2] = {0, 0}; // my posts so far, per kind
+    const auto lastToArrive = [&](int kind) -> bool {
+      if (!blockFlags) return true;
+      const size_t r = posts[kind]++;
+      uint32_t old = 0;
+      if (threadIdx.x % kDdaLL128Warp == 0) old = atomicAdd(&arrived[kind][r % 64], 1u);
+      old = __shfl(old, 0);
+      return old + 1 == (uint32_t)((r / 64 + 1) * perBlock);
+    };
     for (size_t m = 0; m < P && m < n; ++m) {
       const DdaHierSimpleChunk c = ck(m);
       if (c.bytes) rs.push(c);
     }
     if (n && Kin > 1) {
       rs.drain();
-      rs.postPush(ck(0)); // in-card group 0
+      if (lastToArrive(0)) rs.postPush(gateOf(ck(0))); // in-card group 0
     } else if (n && P > 1) {
       rs.drain();
-      for (size_t m = 0; m + 1 < P && m < n; ++m) rs.postPush(ck(m));
+      for (size_t m = 0; m + 1 < P && m < n; ++m) {
+        if (lastToArrive(0)) rs.postPush(gateOf(ck(m)));
+      }
     }
     size_t f = 0; // next chunk to finish
     for (size_t i = 0; ok && f < n; ++i) {
@@ -624,8 +650,8 @@ __launch_bounds__(kDdaHierSimpleRsMaxThreads) __global__ void ddaReduceScatterFa
       const bool ps = i > 0 && i <= n && (i == n || startOf(i) == i); // the group ending at i - 1 is sent
       if (pp || ps) {
         rs.drain();
-        if (pp) rs.postPush(ck(pj));
-        if (ps) rs.postSend(ck(startOf(i - 1)));
+        if (pp && lastToArrive(0)) rs.postPush(gateOf(ck(pj)));
+        if (ps && lastToArrive(1)) rs.postSend(gateOf(ck(startOf(i - 1))));
       }
       const bool sendGate = i % Kin == 0;
       // Flags this iteration's send and first finish wait on, loaded before the push.
@@ -633,21 +659,23 @@ __launch_bounds__(kDdaHierSimpleRsMaxThreads) __global__ void ddaReduceScatterFa
       uint64_t sendPeek = 0, finPeek = 0;
       const size_t f0 = startOf(f < n ? f : 0);
       const bool finGate = f < n && f0 == f && f0 + sizeOf(f0) + (size_t)finishSlack <= i;
-      if (peekOn && i < n && sendGate) sendPeek = rs.peek(ck(i).pos, 0, rs.S - 1);
-      if (peekOn && finGate) finPeek = rs.peek(ck(f).pos, rs.S - 1, rs.nW - (rs.S - 1));
+      if (peekOn && i < n && sendGate) sendPeek = rs.peek(gateOf(ck(i)).pos, 0, rs.S - 1);
+      if (peekOn && finGate) finPeek = rs.peek(gateOf(ck(f)).pos, rs.S - 1, rs.nW - (rs.S - 1));
       if (i + P < n) {
         const DdaHierSimpleChunk c = ck(i + P);
         if (c.bytes) rs.push(c);
       }
       if (i < n) {
         const DdaHierSimpleChunk c = ck(i);
-        if (c.bytes) ok = rs.send(c, tail, sendGate ? &c : nullptr, peekOn ? &sendPeek : nullptr);
+        const DdaHierSimpleChunk g = gateOf(c);
+        if (c.bytes) ok = rs.send(c, tail, sendGate ? &g : nullptr, peekOn ? &sendPeek : nullptr);
       }
       for (int r = 0; r < 2 && ok && f < n; ++r) {
         const size_t s0 = startOf(f);
         if (s0 + sizeOf(s0) + (size_t)finishSlack > i) break; // its group's flags go out at iteration s0 + size
         const DdaHierSimpleChunk c = ck(f);
-        if (c.bytes) ok = rs.finish(c, s0 == f ? &c : nullptr, rs.S - 1, peekOn && r == 0 && finGate ? &finPeek : nullptr);
+        const DdaHierSimpleChunk g = gateOf(c);
+        if (c.bytes) ok = rs.finish(c, s0 == f ? &g : nullptr, rs.S - 1, peekOn && r == 0 && finGate ? &finPeek : nullptr);
         ++f;
       }
     }
