@@ -18,6 +18,10 @@
 #include "algorithms/dda/reduce_scatter/reduce_scatter_dda_fabric_ll128.h"
 
 // TEMP experiment switches.
+// TEMP: 1 stages in-card copies in the writer's own scratch and the reader pulls them; 0 pushes them (the base).
+#ifndef HS_PULL
+#define HS_PULL 1
+#endif
 #ifndef HS_NOSYNC
 #define HS_NOSYNC 0
 #endif
@@ -307,13 +311,20 @@ struct DdaHierSimpleRs {
     return true;
   }
 
+  // The bank holding writer e's A copies for me: writer e, e + 1 places up, stages them in its own (pull), or pushes
+  // them into mine.
+  __device__ __forceinline__ const int8_t* stagedBy(int e) const {
+    if constexpr (!HS_PULL) return bank(rank);
+    return bank(pkg0 + (inRank + e + 1 < S ? inRank + e + 1 : inRank + e + 1 - S));
+  }
+
   // A: for each other rank of my package, i places up, the G shards of ranks at its place in their package. I am
-  // its writer S - i - 1, so my pushes take its slots (S - i - 1) * G + package.
+  // its writer S - i - 1, so the copies take slots (S - i - 1) * G + package of my bank (pull) or its bank (push).
   __device__ __forceinline__ void push(const DdaHierSimpleChunk& c) const {
     for (int i = 1; i < S; ++i) {
       const int peerIn = inRank + i < S ? inRank + i : inRank + i - S;
-      int8_t* const area =
-        wave::uniform(bank(pkg0 + peerIn) + (size_t)((S - i - 1) * G) * slotBytes + c.pos * posStride);
+      int8_t* const area = wave::uniform(bank(HS_PULL ? rank : pkg0 + peerIn) + (size_t)((S - i - 1) * G) * slotBytes +
+                                         c.pos * posStride);
       const int8_t* const from = src + (size_t)peerIn * shardBytes + c.byte;
       const int np = passesOf(c);
       for (int p = 0; p < np; ++p) {
@@ -364,7 +375,6 @@ struct DdaHierSimpleRs {
   __device__ __forceinline__ bool send(const DdaHierSimpleChunk& c, HsTail& tail, const DdaHierSimpleChunk* gate,
                                       const uint64_t* peeked = nullptr) const {
     if (G == 1) return true;
-    const int8_t* const mine = bank(rank) + c.pos * posStride;
     const int np = passesOf(c);
     for (int p = 0; p < np; ++p) {
       for (int base = 0; base < G - 1; base += kDdaHierSimpleRsBatch) {
@@ -393,13 +403,14 @@ struct DdaHierSimpleRs {
           }
         }
         for (int j = 1; j < S; ++j) {
+          const int8_t* const from = wave::uniform(stagedBy(j - 1) + c.pos * posStride);
           uint64_t vr[kDdaHierSimpleRsBatch][kWords];
 #pragma unroll
           for (int k = 0; k < kDdaHierSimpleRsBatch; ++k) {
             if (base + k < G - 1) {
 #pragma unroll
               for (int v = 0; v < kVecs; ++v) {
-                hsLoad(reinterpret_cast<const uint64_t*>(mine + (size_t)((j - 1) * G + pkg[k]) * slotBytes +
+                hsLoad(reinterpret_cast<const uint64_t*>(from + (size_t)((j - 1) * G + pkg[k]) * slotBytes +
                                                          vecByte(np, p, v)),
                        vr[k][2 * v], vr[k][2 * v + 1]);
               }
@@ -501,9 +512,10 @@ struct DdaHierSimpleRs {
           const int e = base + k;
           if (e < nW) {
             const int slot = e < S - 1 ? e * G + upRank : sumSlot0 + e - (S - 1);
+            const int8_t* const from = e < S - 1 ? stagedBy(e) + c.pos * posStride : mine;
 #pragma unroll
             for (int v = 0; v < kVecs; ++v) {
-              hsLoad(reinterpret_cast<const uint64_t*>(mine + (size_t)slot * slotBytes + vecByte(np, p, v)), vr[k][2 * v],
+              hsLoad(reinterpret_cast<const uint64_t*>(from + (size_t)slot * slotBytes + vecByte(np, p, v)), vr[k][2 * v],
                      vr[k][2 * v + 1]);
             }
           }
