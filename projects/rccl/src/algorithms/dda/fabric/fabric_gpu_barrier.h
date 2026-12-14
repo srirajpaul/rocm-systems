@@ -262,6 +262,19 @@ public:
     }
   }
 
+  // Loads early, lane k, the slot rank from(k) posts to this block (k < n), so a later epochSeenPieces can check it with
+  // no round trip; a wait that finds it too old falls back to epochWaitPieces.
+  template <typename From>
+  __device__ __forceinline__ FlagType epochPeekPieces(From from, int n) const {
+    const int lane = static_cast<int>(threadIdx.x % warpSize);
+    return lane < n ? __scoped_atomic_load_n(epochFlagFrom(from(lane)), __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM) : 0;
+  }
+  // True when every lane k < n of `peeked` (epochPeekPieces) holds at least piece `piece`.
+  __device__ __forceinline__ static bool epochSeenPieces(FlagType peeked, int n, FlagType epoch, unsigned piece) {
+    const int lane = static_cast<int>(threadIdx.x % warpSize);
+    return !__any(lane < n && static_cast<int32_t>(peeked - (epoch + 2 + piece)) < 0);
+  }
+
   // The calling wave waits until each rank from(k), k < n <= warpSize, has posted at least piece `piece` to this block;
   // lane k polls rank from(k). No block-wide sync. kAcquire adds an acquire fence for callers that then read the data
   // with loads below system scope. False on abort.

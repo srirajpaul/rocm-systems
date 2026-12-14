@@ -292,9 +292,14 @@ struct DdaHierSimpleRs {
   // Loads my flags e0 .. e0 + n - 1 (n <= a warp) of ring position pos early, a lane per flag, so the load's latency
   // hides behind other work; seen() then checks them without a round trip.
   __device__ __forceinline__ uint64_t peek(size_t pos, int e0, int n) const {
+    if (epochFlags) {
+      if (e0 == 0) return bar.epochPeekPieces([&](int k) { return pkg0 + (inRank + 1 + k) % S; }, n);
+      return bar.epochPeekPieces([&](int k) { return (upRank - 1 - k + 2 * G) % G * S + inRank; }, n);
+    }
     return lane < n ? ddaLL128LoadWord(flagOf(rank, pos, e0 + lane)) : 0;
   }
   __device__ __forceinline__ bool seen(uint64_t v, int n, uint64_t flag) const {
+    if (epochFlags) return FabricGpuBarrier::epochSeenPieces((uint32_t)v, n, ep, (unsigned)flag);
     return !__any(lane < n && v != flag);
   }
 
@@ -701,7 +706,7 @@ __launch_bounds__(kDdaHierSimpleRsMaxThreads) __global__ void ddaReduceScatterFa
       }
       const bool sendGate = i % Kin == 0;
       // Flags this iteration's send and first finish wait on, loaded before the push.
-      const bool peekOn = HS_PEEK && !(HS_NOSYNC == 1 || HS_NOSYNC == 2) && !epochMode;
+      const bool peekOn = HS_PEEK && !(HS_NOSYNC == 1 || HS_NOSYNC == 2);
       uint64_t sendPeek = 0, finPeek = 0;
       const size_t f0 = startOf(f < n ? f : 0);
       const bool finGate = f < n && f0 == f && f0 + sizeOf(f0) + (size_t)finishSlack <= i;
