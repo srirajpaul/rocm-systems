@@ -123,6 +123,11 @@ RCCL_PARAM(DdaLL128Threshold, "DDA_LL128_THRESHOLD", kDdaThresholdUnset);
 // 0 (default) leaves the hierarchical fabric AllGather off, and the scratch it needs unrequested. 1 lets the
 // selector take it inside the arch table's ddaAgHier window.
 RCCL_PARAM(DdaAgHier, "DDA_AG_HIER", 0);
+// Hierarchical LL128 ReduceScatter on partitioned cards: 0 off. Its window (total bytes, MIN_BYTES to MAX_BYTES)
+// follows the arch table unless set.
+RCCL_PARAM(DdaRsHierLL128, "DDA_RS_HIER_LL128", 1);
+RCCL_PARAM(DdaRsHierLL128MinBytes, "DDA_RS_HIER_LL128_MIN_BYTES", kDdaThresholdUnset);
+RCCL_PARAM(DdaRsHierLL128MaxBytes, "DDA_RS_HIER_LL128_MAX_BYTES", kDdaThresholdUnset);
 // Broadcast DDA: unset follows the arch table (any Broadcast DDA tier), 0 off, >0 on.
 RCCL_PARAM(DdaBc, "DDA_BC", kDdaThresholdUnset);
 // When set, bypass the per-arch tuning table entirely and use base-commit
@@ -1688,6 +1693,19 @@ static bool rcclDdaFabricAgHierInWindow(const ncclComm* comm, size_t totalBytes)
   return rcclWindowFits(totalBytes, minBytes, maxBytes);
 }
 
+// Window of the hierarchical LL128 ReduceScatter; a max of 0 = off.
+static void rcclDdaRsHierLL128Window(const ncclComm* comm, size_t* minBytes, size_t* maxBytes) {
+  *minBytes = 0;
+  *maxBytes = 0;
+  if (!rcclParamDdaRsHierLL128()) return;
+  if (const rcclArchThresholds* table = extAlgoArchTable(comm)) {
+    *minBytes = table->ddaRsHierLL128MinBytes;
+    *maxBytes = table->ddaRsHierLL128MaxBytes;
+  }
+  ddaThresholdFromEnv(rcclParamDdaRsHierLL128MinBytes(), minBytes);
+  ddaThresholdFromEnv(rcclParamDdaRsHierLL128MaxBytes(), maxBytes);
+}
+
 int rcclDdaFabricBcLL128Threads(const ncclComm* comm) {
   const rcclArchThresholds* table = extAlgoArchTable(comm);
   if (table == nullptr) return 0;
@@ -2982,10 +3000,15 @@ ncclResult_t rcclSelectReduceScatter(struct ncclComm* comm, const void* sendbuff
     }
 
     // (2) DDA fast paths. Symmetric wins when buffers are registered (-R 2); DDA
-    // enters only when symk is unavailable. LL and LL128 have Blocks helpers, so the other tiers report 0.
+    // enters only when symk is unavailable. LL, LL128 and hierarchical LL128 have Blocks helpers, so the other tiers
+    // report 0.
     const size_t rsDdaVmmMax =
       rcclDdaVmmThresholdCtxTab(archTable, ncclFuncReduceScatter, rsWinRegType, /*graphMode=*/false, comm->nRanks);
-    const size_t rsDdaEntryMax = rcclDdaEntryThresholdTab(archTable, ncclFuncReduceScatter, comm->nRanks);
+    size_t rsDdaHierLL128Min = 0;
+    size_t rsDdaHierLL128Max = 0;
+    rcclDdaRsHierLL128Window(comm, &rsDdaHierLL128Min, &rsDdaHierLL128Max);
+    const size_t rsDdaEntryMax =
+      std::max(rcclDdaEntryThresholdTab(archTable, ncclFuncReduceScatter, comm->nRanks), rsDdaHierLL128Max);
     if (!symEligible && rcclDdaEnabled(comm, totalBytes, rsDdaEntryMax, query, "RS")) {
       const bool ddaFabricArch   = IsArchMatch(comm->archName, "gfx1250");
       if (ddaFabricArch) {
@@ -2996,6 +3019,13 @@ ncclResult_t rcclSelectReduceScatter(struct ncclComm* comm, const void* sendbuff
           decision->algo = RCCL_DDA_FABRIC_LL;
           decision->protocol = NCCL_PROTO_LL;
           decision->nMaxChannels = ncclReduceScatterDdaFabricLLBlocks(comm, recvcount, datatype);
+          return rcclSelectDone("RS", query, decision);
+        }
+        if (rcclWindowFits(totalBytes, rsDdaHierLL128Min, rsDdaHierLL128Max) &&
+            ncclReduceScatterDdaFabricHierLL128Eligible(comm, sendbuff, recvbuff, recvcount, datatype, op)) {
+          decision->algo = RCCL_DDA_FABRIC_HIER;
+          decision->protocol = NCCL_PROTO_LL128;
+          decision->nMaxChannels = ncclReduceScatterDdaFabricHierLL128Blocks(comm, recvcount, datatype);
           return rcclSelectDone("RS", query, decision);
         }
         if (rsDdaLL128Max > 0 && totalBytes <= rsDdaLL128Max &&

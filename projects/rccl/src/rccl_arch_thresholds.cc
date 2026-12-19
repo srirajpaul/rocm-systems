@@ -563,6 +563,9 @@ static const rcclArchThresholds rcclArchThresholds_gfx1250_dpx = {
   .ddaAgHierManyNodes = 4,
   .ddaAgHierManyNodesMaxBytes = 512ULL*1024*1024,
   .ddaAgHierScratchBytes = 512ULL*1024*1024,
+  // Hierarchical LL128 ReduceScatter on unregistered buffers, ahead of flat LL128, from 2 MiB to 256 MiB total.
+  .ddaRsHierLL128MinBytes = 2ULL*1024*1024,
+  .ddaRsHierLL128MaxBytes = 256ULL*1024*1024,
 
   .ddaLL128BcTwoShotThreads = 256,  // two-shot broadcast: 256 threads
   // ReduceScatter LL128 block size, LL128 kernel crossover, and the LL cap on large comms.

@@ -230,6 +230,10 @@ struct rcclArchThresholds {
   size_t ddaAgHierManyNodesMaxBytes;
   // Fabric scratch the hierarchical AllGather asks for; the scratch is sized to cover it.
   size_t ddaAgHierScratchBytes;
+  // ReduceScatter only: inclusive total-byte window of the hierarchical LL128 DDA fabric ReduceScatter on partitioned
+  // cards, which runs ahead of flat LL128. A max of 0 turns it off.
+  size_t ddaRsHierLL128MinBytes;
+  size_t ddaRsHierLL128MaxBytes;
 
   // Ring / Tree crossovers that replace the tuning model's ranges on single-node
   // comms (nNodes == 1). Sizes are per rank as rcclGetSizePerRank() reports them

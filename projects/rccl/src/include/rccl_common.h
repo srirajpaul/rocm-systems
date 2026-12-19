@@ -107,7 +107,7 @@ typedef enum {
   RCCL_DIRECT_A2A,      // gfx1151 full-mesh grouped-P2P AllReduce
   RCCL_FP8_WIDEN_REDUCESCATTER, // fp8 ReduceScatter summed in float and rounded once (rcclFp8WidenedReduceScatter)
   // Appended so the values of the entries above stay stable.
-  RCCL_DDA_FABRIC_HIER, // DDA fabric, hierarchical AllGather (rail alltoall + sibling broadcast)
+  RCCL_DDA_FABRIC_HIER, // DDA fabric, hierarchical AllGather (rail alltoall + sibling broadcast) or ReduceScatter
   RCCL_ALGO_COUNT
 } rcclAddonAlgos_t;
 
