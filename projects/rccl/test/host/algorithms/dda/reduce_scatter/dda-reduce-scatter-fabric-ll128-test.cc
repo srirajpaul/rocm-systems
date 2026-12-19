@@ -6,7 +6,7 @@
 
 // Host-only microtests for src/algorithms/dda/reduce_scatter/dda_reduce_scatter_fabric_ll128.cu: eligibility against
 // the scratch bank's per-rank slot and the LL128 cap, the datatype dispatch, the peer-parallel and batched split, each
-// kernel's slice grid and its caps, and the launch.
+// kernel's slice grid and its caps, and the launch. Then the same for the hierarchical kernel.
 
 #include <gtest/gtest.h>
 
@@ -721,6 +721,143 @@ TEST_F(DdaReduceScatterFabricLL128Microtest, PollBatch_WalkVisitsEveryPeerOnceIn
   // The 4- and 8-rank instances cap the batch at their peer count.
   ExpectPollWalkCoversPeersInRankOrder<3>();
   ExpectPollWalkCoversPeersInRankOrder<7>();
+}
+
+
+// Hierarchical LL128 kernel: 8 ranks as 4 cards of 2 unless a test says otherwise.
+class DdaReduceScatterFabricHierLL128Microtest : public ::testing::Test {
+ protected:
+  // A bank of 8 ranks has 7 slots: 4 pushed shards from the card peer and 3 partial sums.
+  static constexpr size_t kSlots8 = 7;
+
+  void SetUp() override {
+    g_hipGetLastError = [] { return hipSuccess; };
+    comm().rank = 7;
+    comm().ddaHierScaleIn = 2;
+    comm().ddaFabricMaxBlocks = 96;
+    comm().ddaLLEpochLen = 96;
+    comm().ddaRegionLL128.bytes = size_t{1} << 30;
+    comm().addonStopEvent = kStopEvent;
+  }
+
+  void TearDown() override {
+    ResetDdaCollSeams();
+    ResetHipFakes();
+    ResetNcclFakes();
+  }
+
+  ncclComm& comm() { return mock_.comm; }
+
+  // An LL128 region whose slots hold `slices` slices each, at 8 ranks.
+  void SetSlotSlices(size_t slices) { comm().ddaRegionLL128.bytes = 2 * kSlots8 * slices * 2048; }
+
+  bool Eligible(size_t recvcount, ncclDataType_t datatype = ncclFloat32, ncclRedOp_t op = ncclSum) {
+    return ncclReduceScatterDdaFabricHierLL128Eligible(mock_.get(), kSendbuff, kRecvbuff, recvcount, datatype, op);
+  }
+
+  const DdaLaunch& RunOne(size_t recvcount, ncclDataType_t datatype = ncclFloat32, const void* sendbuff = kSendbuff) {
+    g_ddaLaunches.clear();
+    EXPECT_EQ(ncclReduceScatterDdaFabricHierLL128(sendbuff, kRecvbuff, recvcount, datatype, ncclSum, mock_.get(),
+                                                  kStream),
+              ncclSuccess);
+    EXPECT_EQ(g_ddaLaunches.size(), 1u);
+    return g_ddaLaunches.at(0);
+  }
+
+  // The (grid, block) of a launch of `slices` fp32 slices per shard, which Blocks() must report too.
+  std::pair<unsigned, unsigned> GridBlock(size_t slices) {
+    const DdaLaunch& launch = RunOne(slices * kSliceFloats);
+    EXPECT_EQ(ncclReduceScatterDdaFabricHierLL128Blocks(mock_.get(), slices * kSliceFloats, ncclFloat32),
+              launch.grid.x);
+    return {launch.grid.x, launch.block.x};
+  }
+
+  DdaFabricMockComm mock_;
+};
+
+template <typename T, bool kAligned = true>
+const void* HierKernel() {
+  return KernelPtr(&dda::common::ddaReduceScatterFabricHierLL128<T, kAligned>);
+}
+
+TEST_F(DdaReduceScatterFabricHierLL128Microtest, Eligible_PartitionedCardsOnly) {
+  EXPECT_TRUE(Eligible(4));
+  comm().ddaHierScaleIn = 0;
+  EXPECT_FALSE(Eligible(4));
+}
+
+TEST_F(DdaReduceScatterFabricHierLL128Microtest, Eligible_NeedsTheLL128RegionAndEpochs) {
+  EXPECT_FALSE(ncclReduceScatterDdaFabricHierLL128Eligible(nullptr, kSendbuff, kRecvbuff, 4, ncclFloat32, ncclSum));
+  for (int missing = 0; missing < 4; ++missing) {
+    mock_.setFabricResourcesPresent(true);
+    comm().ddaFabricMemHandler = missing == 0 ? nullptr : comm().ddaFabricMemHandler;
+    comm().ddaRegionLL128.self = missing == 1 ? nullptr : comm().ddaRegionLL128.self;
+    comm().ddaRegionLL128.peersDev = missing == 2 ? nullptr : comm().ddaRegionLL128.peersDev;
+    comm().ddaLLEpochLen = missing == 3 ? 0 : comm().ddaLLEpochLen;
+    EXPECT_FALSE(Eligible(4)) << "missing resource " << missing;
+  }
+}
+
+TEST_F(DdaReduceScatterFabricHierLL128Microtest, Eligible_SumOf16BShardsIn2Or4ByteTypes) {
+  EXPECT_TRUE(Eligible(8, ncclFloat16));
+  EXPECT_TRUE(Eligible(8, ncclBfloat16));
+  EXPECT_FALSE(Eligible(16, ncclFloat8e4m3));
+  EXPECT_FALSE(Eligible(4, ncclFloat32, ncclMax));
+  EXPECT_FALSE(Eligible(0));
+  EXPECT_FALSE(Eligible(6));
+}
+
+// A slot holds a whole shard: one slice more than the region gives a slot is not eligible, at any rank count.
+TEST_F(DdaReduceScatterFabricHierLL128Microtest, Eligible_ShardFitsASlot) {
+  SetSlotSlices(10);
+  EXPECT_TRUE(Eligible(10 * kSliceFloats));
+  EXPECT_FALSE(Eligible(10 * kSliceFloats + 4));
+  comm().ddaRegionLL128.bytes -= 256;
+  EXPECT_FALSE(Eligible(10 * kSliceFloats));
+  // 16 ranks: 8 pushed shards and 7 partial sums.
+  comm().nRanks = 16;
+  comm().ddaRegionLL128.bytes = 2 * 15 * 10 * 2048;
+  EXPECT_TRUE(Eligible(10 * kSliceFloats));
+  EXPECT_FALSE(Eligible(10 * kSliceFloats + 4));
+}
+
+TEST_F(DdaReduceScatterFabricHierLL128Microtest, Launch_PassesGeometryAndBank) {
+  const DdaLaunch& launch = RunOne(10 * kSliceFloats);
+  EXPECT_EQ(launch.kernel, (HierKernel<float>()));
+  EXPECT_EQ(launch.stream, kStream);
+  EXPECT_EQ(launch.stopEvent, kStopEvent);
+  ASSERT_EQ(launch.args.size(), 12u);
+  EXPECT_EQ(launch.Arg<float**>(0), comm().ddaRegionLL128.peersDev);
+  EXPECT_EQ(launch.Arg<float*>(1), kRecvbuff);
+  EXPECT_EQ(launch.Arg<const float*>(2), kSendbuff);
+  EXPECT_EQ(launch.Arg<size_t>(3), 10 * kSliceFloats * sizeof(float));
+  EXPECT_EQ(launch.Arg<int>(4), 7);
+  EXPECT_EQ(launch.Arg<int>(5), 2);
+  EXPECT_EQ(launch.Arg<int>(6), 4);
+  EXPECT_EQ(launch.Arg<uint32_t*>(7), comm().ddaLLEpochDev);
+  EXPECT_EQ(launch.Arg<int>(8), 96);
+  EXPECT_EQ(launch.Arg<size_t>(9), 10u);
+  EXPECT_EQ(launch.Arg<size_t>(10), (size_t{1} << 30) / 2);
+  EXPECT_EQ(launch.Arg<dda::common::DdaKernelParams>(11).flag, comm().abortFlagDev);
+}
+
+// One instance per type and buffer alignment; any other type is refused.
+TEST_F(DdaReduceScatterFabricHierLL128Microtest, Launch_PicksTypeAndAlignment) {
+  EXPECT_EQ(RunOne(8, ncclFloat16).kernel, (HierKernel<half>()));
+  EXPECT_EQ(RunOne(8, ncclBfloat16).kernel, (HierKernel<bf16>()));
+  EXPECT_EQ(RunOne(4, ncclFloat32, reinterpret_cast<void*>(0x1008)).kernel, (HierKernel<float, false>()));
+  EXPECT_EQ(
+    ncclReduceScatterDdaFabricHierLL128(kSendbuff, kRecvbuff, 16, ncclFloat8e4m3, ncclSum, mock_.get(), kStream),
+    ncclInvalidArgument);
+}
+
+// 3 push, 3 send and 2 finish warps; a block per slice up to the block cap and the epoch cells.
+TEST_F(DdaReduceScatterFabricHierLL128Microtest, Grid_ABlockPerSliceUpToTheCap) {
+  EXPECT_EQ(GridBlock(10), std::make_pair(10u, 256u));
+  EXPECT_EQ(GridBlock(96), std::make_pair(96u, 256u));
+  EXPECT_EQ(GridBlock(96 * 10), std::make_pair(96u, 256u));
+  comm().ddaLLEpochLen = 50;
+  EXPECT_EQ(GridBlock(96), std::make_pair(50u, 256u));
 }
 
 }  // namespace
