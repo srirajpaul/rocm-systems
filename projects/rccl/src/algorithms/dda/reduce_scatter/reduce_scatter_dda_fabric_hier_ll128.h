@@ -135,14 +135,14 @@ struct DdaHierLL128Rs {
   }
 
   // For each other rank of my package, i places up, my copies of the G shards at its place. I am its copy S - i, so
-  // they take its slots (S - i - 1) * G + package.
-  __device__ __forceinline__ void push(size_t s) const {
+  // they take its slots (S - i - 1) * G + package. Part `part` of `parts` takes every parts-th batch of shards.
+  __device__ __forceinline__ void push(size_t s, int part, int parts) const {
     const int bytes = sliceBytes(s);
     const size_t byte = s * (size_t)kDdaLL128DataBytesPerSlice;
     constexpr int kBatch = kDdaHierLL128RsPushBatch;
     for (int i = 1; i < S; ++i) {
       const int peer = copyUp(i);
-      for (int g0 = 0; g0 < G; g0 += kBatch) {
+      for (int g0 = part * kBatch; g0 < G; g0 += parts * kBatch) {
         uint64_t regs[kBatch][kDdaLL128WordsPerThread];
 #pragma unroll
         for (int k = 0; k < kBatch; ++k) {
@@ -166,10 +166,10 @@ struct DdaHierLL128Rs {
 
   // For the package q + 1 places up, my copy of the shard my counterpart there owns plus my package peers' copies
   // (slots (i - 1) * G + package), into the counterpart's slot (S - 1) * G + q; kDdaHierLL128RsSendBatch packages at
-  // a time. False on abort.
-  __device__ __forceinline__ bool send(size_t s) const {
+  // a time; part `part` of `parts` takes every parts-th batch. False on abort.
+  __device__ __forceinline__ bool send(size_t s, int part, int parts) const {
     constexpr int kB = kDdaHierLL128RsSendBatch;
-    for (int q0 = 0; q0 < G - 1; q0 += kB) {
+    for (int q0 = part * kB; q0 < G - 1; q0 += parts * kB) {
       const int nb = G - 1 - q0 < kB ? G - 1 - q0 : kB;
       uint64_t acc[kB][kDdaLL128WordsPerThread];
       if (!sum<kB, 1>(
@@ -204,9 +204,10 @@ struct DdaHierLL128Rs {
   }
 };
 
-// A block's warps take one role each, and each role sweeps the slices with an index of its own, slices going to
-// blocks first. So pushes, sends and finishes run at once with no sync in the block; they couple only through lines.
-// Slice s is on block s % grid in every role and on every rank, so writer and reader use the same epoch flag.
+// A block's warps take one role each, and each role sweeps the block's slices, s = block + j * grid, with an index of
+// its own. So pushes, sends and finishes run at once with no sync in the block; they couple only through lines. Slice
+// s is on block s % grid in every role and on every rank, so writer and reader use the same epoch flag. A block with
+// one slice (a small shard) has its push and send warps split that slice's batches rather than leave all but one idle.
 //
 // In place (recvbuff aliasing my shard of sendbuff) is safe: only finish reads my shard, and a warp writes a slice
 // after reading it.
@@ -231,19 +232,28 @@ __launch_bounds__(kDdaHierLL128RsThreads) __global__ void ddaReduceScatterFabric
   const int role = warp < kPush ? 0 : warp < kPush + kSend ? 1 : 2;
   const int first = role == 0 ? 0 : role == 1 ? kPush : kPush + kSend;
   const int roleWarps = role == 0 ? kPush : role == 1 ? kSend : (int)(blockDim.x / kDdaLL128Warp) - kPush - kSend;
-  const size_t idx = (size_t)(warp - first) * (size_t)gridDim.x + (size_t)blockIdx.x;
-  const size_t stride = (size_t)gridDim.x * (size_t)roleWarps;
+  const size_t blockSlices = (slicesTotal - blockIdx.x + gridDim.x - 1) / gridDim.x;
   const uint32_t flag32 = ddaGetLLEpochInc(epochDev, blockIdx.x, 1);
   const DdaHierLL128Rs<T, kAligned> rs(peerScratch, recvbuff, sendbuff, shardBytes, rank, scaleIn, nGroups, flag32,
                                        bankSize, params);
 
+  // Warp w of a role takes the block's slices j = w, w + roleWarps, ...; with one slice, the push and send warps
+  // take parts of it.
+  const size_t w = (size_t)(warp - first);
+  const int parts = blockSlices == 1 ? roleWarps : 1;
   bool ok = true;
   if (role == 0) {
-    for (size_t s = idx; s < slicesTotal; s += stride) rs.push(s);
+    for (size_t i = w; i < blockSlices * (size_t)parts; i += (size_t)roleWarps) {
+      rs.push((size_t)blockIdx.x + i / (size_t)parts * (size_t)gridDim.x, (int)(i % (size_t)parts), parts);
+    }
   } else if (role == 1) {
-    for (size_t s = idx; s < slicesTotal && ok; s += stride) ok = rs.send(s);
+    for (size_t i = w; i < blockSlices * (size_t)parts && ok; i += (size_t)roleWarps) {
+      ok = rs.send((size_t)blockIdx.x + i / (size_t)parts * (size_t)gridDim.x, (int)(i % (size_t)parts), parts);
+    }
   } else {
-    for (size_t s = idx; s < slicesTotal && ok; s += stride) ok = rs.finish(s);
+    for (size_t j = w; j < blockSlices && ok; j += (size_t)roleWarps) {
+      ok = rs.finish((size_t)blockIdx.x + j * (size_t)gridDim.x);
+    }
   }
 
   ddaLL128WaitStores();
