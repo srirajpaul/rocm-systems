@@ -27,6 +27,9 @@ namespace dda::common {
 constexpr unsigned kDdaHierLL128RsThreads = 256;
 constexpr int kDdaHierLL128RsPushWarps = 3;
 constexpr int kDdaHierLL128RsSendWarps = 3;
+// Shards whose loads a push warp, and packages whose sums a send warp, has in flight together.
+constexpr int kDdaHierLL128RsPushBatch = 4;
+constexpr int kDdaHierLL128RsSendBatch = 4;
 
 // Shard slots in a bank: the pushes of my package rank i places up take slots (i - 1) * G + package, then the partial
 // sum from the package q + 1 places down takes slot (S - 1) * G + q.
@@ -86,31 +89,45 @@ struct DdaHierLL128Rs {
     return rem < (size_t)kDdaLL128DataBytesPerSlice ? (int)rem : kDdaLL128DataBytesPerSlice;
   }
 
-  // acc = my copy of the shard plus the n >= 1 lines line(k) of my scratch, polled kPoll at a time. False on abort.
-  template <int kPoll, typename Line>
-  __device__ __forceinline__ bool sum(uint64_t (&acc)[kDdaLL128WordsPerThread], size_t s, int shard, int n,
-                                      Line line) const {
-    ddaLL128LoadRegsBegin<int8_t, kDdaLL128LineElems, kAligned>(
-      acc, src + (size_t)shard * shardBytes + s * (size_t)kDdaLL128DataBytesPerSlice, sliceBytes(s), lane, flagLane);
+  // For each of the batch's nb <= kB entries b: acc[b] = my copy of shard(b) plus the n >= 1 lines line(b, k) of my
+  // scratch, kPoll lines an entry at a time, all of the batch's in flight together. False on abort.
+  template <int kB, int kPoll, typename Shard, typename Line>
+  __device__ __forceinline__ bool sum(uint64_t (&acc)[kB][kDdaLL128WordsPerThread], size_t s, int nb, Shard shard,
+                                      int n, Line line) const {
+    // A past-the-end entry repeats the first and is ignored.
+#pragma unroll
+    for (int b = 0; b < kB; ++b) {
+      ddaLL128LoadRegsBegin<int8_t, kDdaLL128LineElems, kAligned>(
+        acc[b], src + (size_t)shard(b < nb ? b : 0) * shardBytes + s * (size_t)kDdaLL128DataBytesPerSlice,
+        sliceBytes(s), lane, flagLane);
+    }
     for (int base = 0; base < n; base += kPoll) {
-      const uint64_t* lines[kPoll];
-      bool valid[kPoll];
+      const uint64_t* lines[kB * kPoll];
+      bool valid[kB * kPoll];
 #pragma unroll
-      for (int k = 0; k < kPoll; ++k) {
-        valid[k] = base + k < n;
-        // A past-the-end entry reads the first line again and is ignored.
-        lines[k] = line(valid[k] ? base + k : 0);
-      }
-      uint64_t vr[kPoll][kDdaLL128WordsPerThread];
-      if (!ddaLL128RsWaitBatch(lines, valid, 2 * lane, flag, flagLane, params, vr)) return false;
-      if (base == 0) ddaLL128LoadRegsFinish(acc, flagLane);
-      // As in the flat kernel, flag-lane odd words fold flags, which are never stored.
-#pragma unroll
-      for (int u = 0; u < kDdaLL128WordsPerThread; ++u) {
+      for (int b = 0; b < kB; ++b) {
 #pragma unroll
         for (int k = 0; k < kPoll; ++k) {
-          const uint64_t v = ddaLL128AddWord<T>(acc[u], vr[k][u]);
-          acc[u] = valid[k] ? v : acc[u];
+          valid[b * kPoll + k] = b < nb && base + k < n;
+          lines[b * kPoll + k] = line(b < nb ? b : 0, base + k < n ? base + k : 0);
+        }
+      }
+      uint64_t vr[kB * kPoll][kDdaLL128WordsPerThread];
+      if (!ddaLL128RsWaitBatch(lines, valid, 2 * lane, flag, flagLane, params, vr)) return false;
+      if (base == 0) {
+#pragma unroll
+        for (int b = 0; b < kB; ++b) ddaLL128LoadRegsFinish(acc[b], flagLane);
+      }
+      // As in the flat kernel, flag-lane odd words fold flags, which are never stored.
+#pragma unroll
+      for (int b = 0; b < kB; ++b) {
+#pragma unroll
+        for (int u = 0; u < kDdaLL128WordsPerThread; ++u) {
+#pragma unroll
+          for (int k = 0; k < kPoll; ++k) {
+            const uint64_t v = ddaLL128AddWord<T>(acc[b][u], vr[b * kPoll + k][u]);
+            acc[b][u] = valid[b * kPoll + k] ? v : acc[b][u];
+          }
         }
       }
     }
@@ -122,25 +139,51 @@ struct DdaHierLL128Rs {
   __device__ __forceinline__ void push(size_t s) const {
     const int bytes = sliceBytes(s);
     const size_t byte = s * (size_t)kDdaLL128DataBytesPerSlice;
+    constexpr int kBatch = kDdaHierLL128RsPushBatch;
     for (int i = 1; i < S; ++i) {
       const int peer = copyUp(i);
-      for (int g = 0; g < G; ++g) {
-        uint64_t regs[kDdaLL128WordsPerThread];
-        ddaLL128LoadRegsBatched<int8_t, kDdaLL128LineElems, kAligned>(
-          regs, src + (size_t)(g * S + peer % S) * shardBytes + byte, bytes, lane, flagLane);
-        ddaLL128StoreWire(slot(peer, (S - i - 1) * G + g, s) + 2 * lane, regs, flag, flagLane);
+      for (int g0 = 0; g0 < G; g0 += kBatch) {
+        uint64_t regs[kBatch][kDdaLL128WordsPerThread];
+#pragma unroll
+        for (int k = 0; k < kBatch; ++k) {
+          if (g0 + k < G) {
+            ddaLL128LoadRegsBegin<int8_t, kDdaLL128LineElems, kAligned>(
+              regs[k], src + (size_t)((g0 + k) * S + peer % S) * shardBytes + byte, bytes, lane, flagLane);
+          }
+        }
+        // Keeps every flag-lane shuffle below the batch's loads.
+        __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+        for (int k = 0; k < kBatch; ++k) {
+          if (g0 + k < G) {
+            ddaLL128LoadRegsFinish(regs[k], flagLane);
+            ddaLL128StoreWire(slot(peer, (S - i - 1) * G + g0 + k, s) + 2 * lane, regs[k], flag, flagLane);
+          }
+        }
       }
     }
   }
 
   // For the package q + 1 places up, my copy of the shard my counterpart there owns plus my package peers' copies
-  // (slots (i - 1) * G + package), into the counterpart's slot (S - 1) * G + q. False on abort.
+  // (slots (i - 1) * G + package), into the counterpart's slot (S - 1) * G + q; kDdaHierLL128RsSendBatch packages at
+  // a time. False on abort.
   __device__ __forceinline__ bool send(size_t s) const {
-    for (int q = 0; q < G - 1; ++q) {
-      const int pkg = pkgUp(q);
-      uint64_t acc[kDdaLL128WordsPerThread];
-      if (!sum<1>(acc, s, pkg * S + inRank, S - 1, [&](int k) { return slot(rank, k * G + pkg, s); })) return false;
-      ddaLL128StoreWire(slot(pkg * S + inRank, (S - 1) * G + q, s) + 2 * lane, acc, flag, flagLane);
+    constexpr int kB = kDdaHierLL128RsSendBatch;
+    for (int q0 = 0; q0 < G - 1; q0 += kB) {
+      const int nb = G - 1 - q0 < kB ? G - 1 - q0 : kB;
+      uint64_t acc[kB][kDdaLL128WordsPerThread];
+      if (!sum<kB, 1>(
+            acc, s, nb, [&](int b) { return pkgUp(q0 + b) * S + inRank; }, S - 1,
+            [&](int b, int i) { return slot(rank, i * G + pkgUp(q0 + b), s); })) {
+        return false;
+      }
+#pragma unroll
+      for (int b = 0; b < kB; ++b) {
+        if (b < nb) {
+          ddaLL128StoreWire(slot(pkgUp(q0 + b) * S + inRank, (S - 1) * G + q0 + b, s) + 2 * lane, acc[b], flag,
+                            flagLane);
+        }
+      }
     }
     return true;
   }
@@ -149,13 +192,13 @@ struct DdaHierLL128Rs {
   // recvbuff. False on abort.
   __device__ __forceinline__ bool finish(size_t s) const {
     const int nCopies = S - 1;
-    uint64_t acc[kDdaLL128WordsPerThread];
-    if (!sum<kDdaLL128RsPollBatch<T>>(acc, s, rank, nCopies + G - 1, [&](int k) {
-          return slot(rank, k < nCopies ? k * G + upRank : nCopies * G + k - nCopies, s);
-        })) {
+    uint64_t acc[1][kDdaLL128WordsPerThread];
+    if (!sum<1, kDdaLL128RsPollBatch<T>>(
+          acc, s, 1, [&](int) { return rank; }, nCopies + G - 1,
+          [&](int, int k) { return slot(rank, k < nCopies ? k * G + upRank : nCopies * G + k - nCopies, s); })) {
       return false;
     }
-    ddaLL128StoreRegs<int8_t, kDdaLL128LineElems, kAligned>(dst + s * (size_t)kDdaLL128DataBytesPerSlice, acc,
+    ddaLL128StoreRegs<int8_t, kDdaLL128LineElems, kAligned>(dst + s * (size_t)kDdaLL128DataBytesPerSlice, acc[0],
                                                             sliceBytes(s), lane, flagLane);
     return true;
   }
