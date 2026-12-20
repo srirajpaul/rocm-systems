@@ -311,6 +311,10 @@ static DdaArLL128Kernel<T> ddaArLL128OneShotKernel(int nRanks, bool aligned) {
 template <typename T>
 static DdaArLL128Kernel<T> ddaArLL128OneShotPeerParKernel(int nRanks, bool aligned) {
   return dda::common::ddaPickAligned(aligned, [nRanks](auto a) {
+    // A 16-rank instance too; ddaPickRanksCt has only 4 and 8.
+    if (nRanks == 16) {
+      return &dda::common::ddaAllReduceFlatLL128PeerPar<T, 16, decltype(a)::value>;
+    }
     return dda::common::ddaPickRanksCt(nRanks, [](auto n) -> DdaArLL128Kernel<T> {
       constexpr int kN = decltype(n)::value;
       return &dda::common::ddaAllReduceFlatLL128PeerPar<T, kN, decltype(a)::value>;

@@ -95,6 +95,36 @@ __device__ __forceinline__ bool ddaLL128ArPeerPoll(const uint64_t* wire, uint64_
 #endif
 }
 
+// ddaLL128ArPeerPoll split in two, so a slice's loads can be in flight while the warp does other work. Begin
+// issues one try of the loads; Finish checks the flags and polls on only if a line has not landed. Needs the
+// cooperative loads (payload lands with its flag); without them Begin does nothing and Finish is the plain poll.
+__device__ __forceinline__ void ddaLL128ArPeerPollBegin(const uint64_t* wire, uint64_t (&vr)[kDdaLL128WordsPerThread]) {
+#if RCCL_HAVE_COOPERATIVE_ATOMIC_BUILTINS
+#pragma unroll
+  for (int u = 0; u < kDdaLL128WordsPerThread; u += 2) {
+    ddaLL128LoadAtomic16B(wire + u * kDdaLL128Warp, vr[u], vr[u + 1]);
+  }
+#else
+  (void)wire;
+  (void)vr;
+#endif
+}
+__device__ __forceinline__ bool ddaLL128ArPeerPollFinish(const uint64_t* wire, uint64_t (&vr)[kDdaLL128WordsPerThread],
+                                                         uint64_t flag, int lane, DdaKernelParams params) {
+#if RCCL_HAVE_COOPERATIVE_ATOMIC_BUILTINS
+  const bool flagLane = ddaLL128IsFlagLane(lane);
+  bool miss = false;
+#pragma unroll
+  for (int u = 0; u < kDdaLL128WordsPerThread; u += 2) {
+    miss |= flagLane && (vr[u + 1] != flag);
+  }
+  if (!__any(miss)) {
+    return true;
+  }
+#endif
+  return ddaLL128ArPeerPoll(wire, vr, flag, lane, params);
+}
+
 // Rank-order fold of one slice across a warp group, through LDS. In rounds of
 // groupWarps ranks, warp groupWarp parks rank base + groupWarp's copy of the slice
 // (its own from `self`, a peer's polled from that peer's slot under `gather`) in
@@ -122,16 +152,20 @@ __device__ __forceinline__ bool ddaLL128ArPeerFold(DdaLL128Pair (*lds)[kDdaLL128
   const int groupThreads = groupWarps * kDdaLL128Warp; // threads per group
 
   DdaLL128Pair acc[kDdaLL128ArPeerFoldPairs] = {};
+  // The copy parked next. Round 0's is read here; each later round's is started before the previous round's
+  // fold and finished after it, so its poll latency hides under that fold.
+  uint64_t vr[kDdaLL128WordsPerThread] = {};
+  if (live && groupWarp < nRanks) {
+    if (groupWarp == selfRank) {
+      ddaLL128LoadRegsBatched<int8_t, kDdaLL128LineElems, kAligned>(vr, self, eltInSlice, lane, flagLane);
+    } else if (!ddaLL128ArPeerPoll(gather + (uint64_t)groupWarp * (uint64_t)slotWords + 2 * lane, vr, flag, lane,
+                                   params)) {
+      aborted = 1;
+    }
+  }
   for (int base = 0; base < nRanks; base += groupWarps) {
     const int rank = base + groupWarp;
     if (live && rank < nRanks) {
-      uint64_t vr[kDdaLL128WordsPerThread] = {};
-      if (rank == selfRank) {
-        ddaLL128LoadRegsBatched<int8_t, kDdaLL128LineElems, kAligned>(vr, self, eltInSlice, lane, flagLane);
-      } else if (!ddaLL128ArPeerPoll(gather + (uint64_t)rank * (uint64_t)slotWords + 2 * lane, vr, flag, lane,
-                                     params)) {
-        aborted = 1;
-      }
 #pragma unroll
       for (int u = 0; u < kDdaLL128Pairs; ++u) {
         lds[warp][u * kDdaLL128Warp + lane] = {vr[2 * u], vr[2 * u + 1]};
@@ -141,6 +175,22 @@ __device__ __forceinline__ bool ddaLL128ArPeerFold(DdaLL128Pair (*lds)[kDdaLL128
     if (aborted) {
       return false;
     }
+
+    // Start the next round's copy; finished after this round's closing barrier.
+    const int next = rank + groupWarps;
+    const bool fetch = live && next < nRanks;
+    const uint64_t* nextWire = gather + (uint64_t)next * (uint64_t)slotWords + 2 * lane;
+    if (fetch) {
+      if (next == selfRank) {
+        ddaLL128LoadRegsBegin<int8_t, kDdaLL128LineElems, kAligned>(vr, self, eltInSlice, lane, flagLane);
+      } else {
+        ddaLL128ArPeerPollBegin(nextWire, vr);
+      }
+    }
+#if defined(__HIP_DEVICE_COMPILE__) && __has_builtin(__builtin_amdgcn_sched_barrier)
+    // Keeps the loads above the fold.
+    __builtin_amdgcn_sched_barrier(0);
+#endif
 
     // On a flag lane the copies hold a flag in each pair's hi word, not payload; that
     // sum is never stored, since ddaLL128StoreRegs re-derives those slots.
@@ -152,11 +202,19 @@ __device__ __forceinline__ bool ddaLL128ArPeerFold(DdaLL128Pair (*lds)[kDdaLL128
       for (int k = 0; k < kDdaLL128ArPeerFoldPairs; ++k) {
         const int pairPos = groupThread + k * groupThreads; // 16B pair of the slice this thread folds
         if (pairPos < kDdaLL128PairsPerSlice) {
+          // Read this round's nIn parked copies first, so the reads go out together, then fold them in rank
+          // order. nIn is wave-uniform, so neither loop diverges, and only the round's copies are read and added.
+          DdaLL128Pair v[kRoundMax];
 #pragma unroll
           for (int j = 0; j < kRoundMax; ++j) {
             if (j < nIn) {
-              const DdaLL128Pair v = lds[group * groupWarps + j][pairPos];
-              acc[k] = (base == 0 && j == 0) ? v : ddaLL128ArAddPair<T>(acc[k], v);
+              v[j] = lds[group * groupWarps + j][pairPos];
+            }
+          }
+#pragma unroll
+          for (int j = 0; j < kRoundMax; ++j) {
+            if (j < nIn) {
+              acc[k] = (base == 0 && j == 0) ? v[j] : ddaLL128ArAddPair<T>(acc[k], v[j]);
             }
           }
           // Only this thread reads pairPos, and the store warp parks nothing more until it has read the sum.
@@ -168,6 +226,14 @@ __device__ __forceinline__ bool ddaLL128ArPeerFold(DdaLL128Pair (*lds)[kDdaLL128
     }
     // Ends the round: the next one overwrites lds, and the caller reads the sum.
     ddaLdsBarrier();
+
+    if (fetch) {
+      if (next == selfRank) {
+        ddaLL128LoadRegsFinish(vr, flagLane);
+      } else if (!ddaLL128ArPeerPollFinish(nextWire, vr, flag, lane, params)) {
+        aborted = 1;
+      }
+    }
   }
   return true;
 }
